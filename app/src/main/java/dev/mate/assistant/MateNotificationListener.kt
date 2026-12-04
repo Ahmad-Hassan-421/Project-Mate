@@ -163,6 +163,10 @@ class MateNotificationListener : NotificationListenerService() {
         if (bannedPhone != null && bannedPhone.muteMessages) {
             runCatching { cancelNotification(sbn.key) }
             logRecordOnce(app, "Phone", bannedPhone, "Muted message notification")
+            return
+        }
+        if (!sbn.isOngoing && !AppAccessPolicy.blocksPackage(sbn.packageName) && (title.isNotBlank() || text.isNotBlank())) {
+            app.triggerBus.onNotificationPosted(sbn.packageName, title, text)
         }
     }
 

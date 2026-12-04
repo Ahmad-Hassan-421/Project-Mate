@@ -241,14 +241,7 @@ class ReminderReceiver : BroadcastReceiver() {
                 }
             }
             Intent.ACTION_USER_PRESENT -> {
-                val pending = goAsync()
-                CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
-                    try {
-                        ReminderScheduler.resumeDueChains(app)
-                    } finally {
-                        pending.finish()
-                    }
-                }
+                app.triggerBus.onUnlockOrScreenOn()
             }
             ReminderScheduler.ACTION_REMINDER_DUE -> {
                 val id = intent.getLongExtra("reminder_id", 0L)

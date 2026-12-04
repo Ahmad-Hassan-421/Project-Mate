@@ -47,11 +47,12 @@ class RoomMigrationAndMemoryJvmTest {
                 stmt.execute("INSERT INTO auton_lessons (kind, patternKey, contextPkg, resolution, failureReason, failCount, successCount, updatedAt) VALUES ('PHRASE_FIX', 'check juice', '', 'check battery', '', 0, 2, 100)")
             }
 
-            // Execute Room Migrations 1 -> 2 -> 3 -> 4
+            // Execute Room Migrations 1 -> 2 -> 3 -> 4 -> 5
             val proxy = jdbcProxy(conn)
             MateTasksStore.MIGRATION_1_2.migrate(proxy)
             MateTasksStore.MIGRATION_2_3.migrate(proxy)
             MateTasksStore.MIGRATION_3_4.migrate(proxy)
+            MateTasksStore.MIGRATION_4_5.migrate(proxy)
 
             // Assert zero data loss on all v1 tables
             conn.createStatement().use { stmt ->
@@ -110,6 +111,14 @@ class RoomMigrationAndMemoryJvmTest {
                     "INSERT INTO audit_events (uuid, toolId, actionSummary, riskTier, policyDecision, outcomeStatus, undoPayloadJson, undone, createdAt, updatedAt, originDeviceId) " +
                         "VALUES ('au-1', 'tasks.note', 'Saved note', 'T1', 'AUTO_ALLOW', 'Completed', '{}', 0, 100, 100, 'android-test')"
                 )
+                stmt.execute(
+                    "INSERT INTO missions (uuid, title, goalPrompt, triggerSpecJson, conditionRule, actionGraphTemplate, autonomyTierCap, cooldownMinutes, quietHoursPolicy, status, lastTriggeredAtMs, createdAt, updatedAt, originDeviceId) " +
+                        "VALUES ('m-1', 'Low battery', 'Alert <= 15%', '{\"triggerType\":\"BATTERY_THRESHOLD\"}', 'battery <= 15', '{}', 'T1', 60, 'BATCH_FOR_BRIEFING', 'ACTIVE', 0, 100, 100, 'android-test')"
+                )
+                stmt.execute(
+                    "INSERT INTO pulse_briefings (uuid, kind, title, body, itemCount, dismissed, createdAt) " +
+                        "VALUES ('b-1', 'MORNING_BRIEF', 'Morning Brief', 'All clear', 0, 0, 100)"
+                )
                 stmt.executeQuery("SELECT COUNT(*) FROM memory_chunks").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM entity_nodes").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM commitments").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
@@ -118,6 +127,8 @@ class RoomMigrationAndMemoryJvmTest {
                 stmt.executeQuery("SELECT COUNT(*) FROM trust_rules").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM approval_requests").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM audit_events").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
+                stmt.executeQuery("SELECT COUNT(*) FROM missions").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
+                stmt.executeQuery("SELECT COUNT(*) FROM pulse_briefings").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
             }
         }
     }

@@ -44,6 +44,15 @@ class AgentPreferences(context: Context) {
     var approvalTimeoutMinutes: Int
         get() = store.getInt("approvalTimeoutMinutes", 15).coerceIn(1, 120)
         set(value) { store.edit().putInt("approvalTimeoutMinutes", value.coerceIn(1, 120)).apply(); notifyChanged() }
+    var quietStartHour: Int
+        get() = store.getInt("quietStartHour", 22).coerceIn(0, 23)
+        set(value) { store.edit().putInt("quietStartHour", value.coerceIn(0, 23)).apply(); notifyChanged() }
+    var quietEndHour: Int
+        get() = store.getInt("quietEndHour", 7).coerceIn(0, 23)
+        set(value) { store.edit().putInt("quietEndHour", value.coerceIn(0, 23)).apply(); notifyChanged() }
+    var maxProactiveNudgesPerHour: Int
+        get() = store.getInt("maxProactiveNudgesPerHour", 3).coerceIn(1, 12)
+        set(value) { store.edit().putInt("maxProactiveNudgesPerHour", value.coerceIn(1, 12)).apply(); notifyChanged() }
     var defaultMessagingApp: String
         get() = store.getString("defaultMessagingApp", dev.mate.commands.CommunicationPolicy.whatsappPackage).orEmpty()
         set(value) { store.edit().putString("defaultMessagingApp", value).apply(); notifyChanged() }

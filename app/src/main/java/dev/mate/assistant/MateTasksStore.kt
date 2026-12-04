@@ -256,6 +256,43 @@ data class AuditEventEntity(
     val originDeviceId: String = ""
 )
 
+@Entity(
+    tableName = "missions",
+    indices = [Index(value = ["uuid"], unique = true), Index(value = ["status", "updatedAt"])]
+)
+data class MissionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uuid: String,
+    val title: String,
+    val goalPrompt: String,
+    val triggerSpecJson: String,
+    val conditionRule: String = "",
+    val actionGraphTemplate: String = "{}",
+    val autonomyTierCap: String = "T1",
+    val cooldownMinutes: Int = 60,
+    val quietHoursPolicy: String = "BATCH_FOR_BRIEFING",
+    val status: String = "ACTIVE", // ACTIVE | PAUSED | COMPLETED
+    val lastTriggeredAtMs: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val originDeviceId: String = ""
+)
+
+@Entity(
+    tableName = "pulse_briefings",
+    indices = [Index(value = ["createdAt"])]
+)
+data class PulseBriefingEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uuid: String,
+    val kind: String, // MORNING_BRIEF | EVENING_WRAP | QUIET_DIGEST
+    val title: String,
+    val body: String,
+    val itemCount: Int = 0,
+    val dismissed: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
 @Dao
 interface TasksDao {
     // Reminders
@@ -536,6 +573,40 @@ interface TasksDao {
 
     @Query("UPDATE audit_events SET undone = 1, updatedAt = :updatedAt WHERE id = :id")
     suspend fun markAuditUndone(id: Long, updatedAt: Long)
+
+    @Query("SELECT * FROM audit_events ORDER BY createdAt DESC LIMIT :limit")
+    suspend fun recentAuditEvents(limit: Int = 100): List<AuditEventEntity>
+
+    @Query("SELECT * FROM banned_call_records WHERE createdAt >= :sinceMs ORDER BY createdAt DESC")
+    suspend fun bannedCallRecordsSince(sinceMs: Long): List<BannedCallRecordEntity>
+
+    // Phase 5: Proactive Missions & Pulse Briefings
+    @Query("SELECT * FROM missions ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 WHEN status = 'PAUSED' THEN 1 ELSE 2 END ASC, updatedAt DESC")
+    fun observeMissions(): Flow<List<MissionEntity>>
+
+    @Query("SELECT * FROM missions WHERE status = 'ACTIVE'")
+    suspend fun activeMissions(): List<MissionEntity>
+
+    @Insert
+    suspend fun insertMission(mission: MissionEntity): Long
+
+    @Query("UPDATE missions SET status = :status, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateMissionStatus(id: Long, status: String, updatedAt: Long)
+
+    @Query("UPDATE missions SET lastTriggeredAtMs = :triggeredAt, updatedAt = :triggeredAt WHERE id = :id")
+    suspend fun markMissionTriggered(id: Long, triggeredAt: Long)
+
+    @Query("DELETE FROM missions WHERE id = :id")
+    suspend fun deleteMission(id: Long)
+
+    @Query("SELECT * FROM pulse_briefings WHERE dismissed = 0 ORDER BY createdAt DESC LIMIT 10")
+    fun observeBriefings(): Flow<List<PulseBriefingEntity>>
+
+    @Insert
+    suspend fun insertBriefing(briefing: PulseBriefingEntity): Long
+
+    @Query("UPDATE pulse_briefings SET dismissed = 1 WHERE id = :id")
+    suspend fun dismissBriefing(id: Long)
 }
 
 @Database(
@@ -554,9 +625,11 @@ interface TasksDao {
         TaskNodeEntity::class,
         TrustRuleEntity::class,
         ApprovalRequestEntity::class,
-        AuditEventEntity::class
+        AuditEventEntity::class,
+        MissionEntity::class,
+        PulseBriefingEntity::class
     ],
-    version = 4
+    version = 5
 )
 abstract class MateTasksStore : RoomDatabase() {
     abstract fun tasks(): TasksDao
@@ -744,6 +817,50 @@ abstract class MateTasksStore : RoomDatabase() {
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_audit_events_uuid` ON `audit_events` (`uuid`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_audit_events_createdAt` ON `audit_events` (`createdAt`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_audit_events_toolId` ON `audit_events` (`toolId`)")
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `missions` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `uuid` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `goalPrompt` TEXT NOT NULL,
+                        `triggerSpecJson` TEXT NOT NULL,
+                        `conditionRule` TEXT NOT NULL,
+                        `actionGraphTemplate` TEXT NOT NULL,
+                        `autonomyTierCap` TEXT NOT NULL,
+                        `cooldownMinutes` INTEGER NOT NULL,
+                        `quietHoursPolicy` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `lastTriggeredAtMs` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `originDeviceId` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_missions_uuid` ON `missions` (`uuid`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_missions_status_updatedAt` ON `missions` (`status`, `updatedAt`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `pulse_briefings` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `uuid` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `body` TEXT NOT NULL,
+                        `itemCount` INTEGER NOT NULL,
+                        `dismissed` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_pulse_briefings_createdAt` ON `pulse_briefings` (`createdAt`)")
             }
         }
     }
