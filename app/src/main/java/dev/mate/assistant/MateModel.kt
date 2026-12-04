@@ -27,7 +27,10 @@ const val WAITING = "Open the target app and tap the Mate accessibility shortcut
 class MateApp : Application() {
     private val writes = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
     internal val schedulerRecovery by lazy {
-        writes.async { tasksStore.tasks().recoverInterruptedChains() }
+        writes.async {
+            tasksStore.tasks().recoverInterruptedChains()
+            tasksStore.tasks().recoverInterruptedGraphs()
+        }
     }
     override fun onCreate() {
         super.onCreate()
@@ -46,6 +49,7 @@ class MateApp : Application() {
                         val locked = getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
                         if (!locked) {
                             ReminderScheduler.resumeDueChains(this@MateApp)
+                            orchestrator.resumePendingDagGraphs(this@MateApp)
                         }
                     }
                 }
@@ -59,6 +63,7 @@ class MateApp : Application() {
             tasksStore.tasks().upcomingReminders(started).forEach { ReminderScheduler.schedule(this@MateApp, it) }
             tasksStore.tasks().upcomingChains(started).forEach { ReminderScheduler.scheduleChain(this@MateApp, it) }
             ReminderScheduler.resumeDueChains(this@MateApp)
+            orchestrator.resumePendingDagGraphs(this@MateApp)
             memoryEngine.scheduleBackgroundConsolidation()
         }
     }
@@ -82,7 +87,11 @@ class MateApp : Application() {
         }
     }
     val store by lazy { Room.databaseBuilder(this, MateStore::class.java, "mate.db").addMigrations(MateStore.MIGRATION_1_2).build() }
-    val tasksStore by lazy { Room.databaseBuilder(this, MateTasksStore::class.java, "mate_tasks.db").addMigrations(MateTasksStore.MIGRATION_1_2).build() }
+    val tasksStore by lazy {
+        Room.databaseBuilder(this, MateTasksStore::class.java, "mate_tasks.db")
+            .addMigrations(MateTasksStore.MIGRATION_1_2, MateTasksStore.MIGRATION_2_3)
+            .build()
+    }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)

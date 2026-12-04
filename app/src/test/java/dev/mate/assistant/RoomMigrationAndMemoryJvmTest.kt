@@ -47,8 +47,10 @@ class RoomMigrationAndMemoryJvmTest {
                 stmt.execute("INSERT INTO auton_lessons (kind, patternKey, contextPkg, resolution, failureReason, failCount, successCount, updatedAt) VALUES ('PHRASE_FIX', 'check juice', '', 'check battery', '', 0, 2, 100)")
             }
 
-            // Execute Room Migration(1, 2)
-            MateTasksStore.MIGRATION_1_2.migrate(jdbcProxy(conn))
+            // Execute Room Migration(1, 2) and Migration(2, 3)
+            val proxy = jdbcProxy(conn)
+            MateTasksStore.MIGRATION_1_2.migrate(proxy)
+            MateTasksStore.MIGRATION_2_3.migrate(proxy)
 
             // Assert zero data loss on all v1 tables
             conn.createStatement().use { stmt ->
@@ -74,7 +76,7 @@ class RoomMigrationAndMemoryJvmTest {
                     assertTrue(rs.next()); assertEquals("check juice", rs.getString(1))
                 }
 
-                // Verify new v2 tables accept inserts and queries
+                // Verify new v2 and v3 tables accept inserts and queries
                 stmt.execute(
                     "INSERT INTO memory_chunks (uuid, type, content, embedding, importanceScore, createdAt, updatedAt, lastAccessedAt, accessCount, originDeviceId, privacyRedacted) " +
                         "VALUES ('u-1', 'NOTE', 'Gate code 4412', X'0000803F', 0.9, 100, 100, 100, 1, 'android-test', 0)"
@@ -87,9 +89,19 @@ class RoomMigrationAndMemoryJvmTest {
                     "INSERT INTO commitments (uuid, title, counterpartyEntityId, dueAt, status, sourceRef, confidence, createdAt, updatedAt, originDeviceId) " +
                         "VALUES ('c-1', 'Send slides', 1, 5000, 'OPEN', 'chat:1', 0.9, 100, 100, 'android-test')"
                 )
+                stmt.execute(
+                    "INSERT INTO task_graphs (graphId, title, status, summary, scheduledChainId, createdAt, updatedAt, originDeviceId) " +
+                        "VALUES ('g-1', 'Morning DAG', 'PENDING', '', NULL, 100, 100, 'android-test')"
+                )
+                stmt.execute(
+                    "INSERT INTO task_nodes (graphId, nodeId, nodeType, title, dependsOnJson, toolOrSubagentId, inputTemplateJson, conditionExpr, trueBranchJson, falseBranchJson, status, retryCount, maxRetries, retryDelayMs, requiresForegroundUi, outputPayloadJson, errorDetail, updatedAt) " +
+                        "VALUES ('g-1', 'n1', 'TOOL_CALL', 'Time', '[]', 'facts.device_info', '{}', '', '[]', '[]', 'PENDING', 0, 0, 250, 0, '', '', 100)"
+                )
                 stmt.executeQuery("SELECT COUNT(*) FROM memory_chunks").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM entity_nodes").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM commitments").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
+                stmt.executeQuery("SELECT COUNT(*) FROM task_graphs").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
+                stmt.executeQuery("SELECT COUNT(*) FROM task_nodes").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
             }
         }
     }

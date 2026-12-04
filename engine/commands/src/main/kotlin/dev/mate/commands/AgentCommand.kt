@@ -115,7 +115,7 @@ object AgentParser {
         }
         val (body, timeSpec) = matchPair ?: return null
         val steps = splitChain(body)
-        if (steps.isEmpty() || steps.size > 10) return null
+        if (steps.isEmpty() || steps.size > 40) return null
         if (!isLeading) {
             val last = steps.last()
             if (CommunicationPolicy.startsMessage(last) && last.contains(" saying ", true) &&
@@ -224,8 +224,8 @@ object AgentParser {
             "check", "see", "view", "look for", "tell me", "i want to know" -> return AgentCommand.Gemini(null)
         }
         val pieces = splitChain(prepared)
-        if (pieces.size > 10) return AgentCommand.Unknown("Use at most ten actions in one command chain.")
-        if (pieces.size in 2..10) {
+        if (pieces.size > 40) return AgentCommand.Unknown("Use at most forty actions in one workflow.")
+        if (pieces.size in 2..40) {
             val commands = parseChainSteps(pieces)
             commands.filterIsInstance<AgentCommand.Clarify>().firstOrNull()?.let { return it }
             if (commands.none { it is AgentCommand.Unknown }) return AgentCommand.Compound(commands)

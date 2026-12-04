@@ -149,6 +149,55 @@ data class CommitmentEntity(
     val originDeviceId: String = ""
 )
 
+@Entity(
+    tableName = "task_graphs",
+    indices = [Index(value = ["status", "updatedAt"]), Index(value = ["scheduledChainId"])]
+)
+data class TaskGraphEntity(
+    @PrimaryKey val graphId: String,
+    val title: String,
+    val status: String = "PENDING",
+    val summary: String = "",
+    val scheduledChainId: Long? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val originDeviceId: String = ""
+)
+
+@Entity(
+    tableName = "task_nodes",
+    foreignKeys = [
+        ForeignKey(
+            entity = TaskGraphEntity::class,
+            parentColumns = ["graphId"],
+            childColumns = ["graphId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index(value = ["graphId", "nodeId"], unique = true), Index(value = ["status"])]
+)
+data class TaskNodeEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val graphId: String,
+    val nodeId: String,
+    val nodeType: String,
+    val title: String,
+    val dependsOnJson: String = "[]",
+    val toolOrSubagentId: String = "",
+    val inputTemplateJson: String = "{}",
+    val conditionExpr: String = "",
+    val trueBranchJson: String = "[]",
+    val falseBranchJson: String = "[]",
+    val status: String = "PENDING",
+    val retryCount: Int = 0,
+    val maxRetries: Int = 0,
+    val retryDelayMs: Long = 250L,
+    val requiresForegroundUi: Boolean = false,
+    val outputPayloadJson: String = "",
+    val errorDetail: String = "",
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
 @Dao
 interface TasksDao {
     // Reminders
@@ -335,6 +384,48 @@ interface TasksDao {
 
     @Query("DELETE FROM commitments WHERE id = :id")
     suspend fun deleteCommitment(id: Long)
+
+    // Phase 3: Persistent DAG Task Graphs & Nodes
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertGraph(graph: TaskGraphEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertNodes(nodes: List<TaskNodeEntity>)
+
+    @Query("SELECT * FROM task_graphs WHERE graphId = :graphId LIMIT 1")
+    suspend fun findGraph(graphId: String): TaskGraphEntity?
+
+    @Query("SELECT * FROM task_graphs WHERE scheduledChainId = :chainId LIMIT 1")
+    suspend fun findGraphByChain(chainId: Long): TaskGraphEntity?
+
+    @Query("SELECT * FROM task_graphs ORDER BY updatedAt DESC LIMIT 50")
+    fun observeGraphs(): Flow<List<TaskGraphEntity>>
+
+    @Query("SELECT * FROM task_graphs WHERE status IN ('PAUSED_UNLOCK', 'AWAITING_APPROVAL', 'PENDING') ORDER BY updatedAt ASC")
+    suspend fun incompleteGraphs(): List<TaskGraphEntity>
+
+    @Query("SELECT * FROM task_nodes WHERE graphId = :graphId ORDER BY id ASC")
+    suspend fun findNodesForGraph(graphId: String): List<TaskNodeEntity>
+
+    @Query("UPDATE task_graphs SET status = :status, summary = :summary, updatedAt = :updatedAt WHERE graphId = :graphId")
+    suspend fun updateGraphStatus(graphId: String, status: String, summary: String, updatedAt: Long)
+
+    @Query(
+        "UPDATE task_nodes SET status = :status, retryCount = :retryCount, outputPayloadJson = :outputPayloadJson, " +
+            "errorDetail = :errorDetail, updatedAt = :updatedAt WHERE graphId = :graphId AND nodeId = :nodeId"
+    )
+    suspend fun updateTaskNodeState(
+        graphId: String,
+        nodeId: String,
+        status: String,
+        retryCount: Int,
+        outputPayloadJson: String,
+        errorDetail: String,
+        updatedAt: Long
+    )
+
+    @Query("UPDATE task_graphs SET status = 'PAUSED_UNLOCK', summary = 'Interrupted by restart; ready to resume.', updatedAt = :updatedAt WHERE status = 'RUNNING'")
+    suspend fun recoverInterruptedGraphs(updatedAt: Long = System.currentTimeMillis()): Int
 }
 
 @Database(
@@ -348,9 +439,11 @@ interface TasksDao {
         AutonLessonEntity::class,
         MemoryChunkEntity::class,
         EntityNodeEntity::class,
-        CommitmentEntity::class
+        CommitmentEntity::class,
+        TaskGraphEntity::class,
+        TaskNodeEntity::class
     ],
-    version = 2
+    version = 3
 )
 abstract class MateTasksStore : RoomDatabase() {
     abstract fun tasks(): TasksDao
@@ -417,6 +510,57 @@ abstract class MateTasksStore : RoomDatabase() {
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_commitments_uuid` ON `commitments` (`uuid`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_status_dueAt` ON `commitments` (`status`, `dueAt`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_counterpartyEntityId` ON `commitments` (`counterpartyEntityId`)")
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `task_graphs` (
+                        `graphId` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `scheduledChainId` INTEGER,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `originDeviceId` TEXT NOT NULL,
+                        PRIMARY KEY(`graphId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_task_graphs_status_updatedAt` ON `task_graphs` (`status`, `updatedAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_task_graphs_scheduledChainId` ON `task_graphs` (`scheduledChainId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `task_nodes` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `graphId` TEXT NOT NULL,
+                        `nodeId` TEXT NOT NULL,
+                        `nodeType` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `dependsOnJson` TEXT NOT NULL,
+                        `toolOrSubagentId` TEXT NOT NULL,
+                        `inputTemplateJson` TEXT NOT NULL,
+                        `conditionExpr` TEXT NOT NULL,
+                        `trueBranchJson` TEXT NOT NULL,
+                        `falseBranchJson` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `retryCount` INTEGER NOT NULL,
+                        `maxRetries` INTEGER NOT NULL,
+                        `retryDelayMs` INTEGER NOT NULL,
+                        `requiresForegroundUi` INTEGER NOT NULL,
+                        `outputPayloadJson` TEXT NOT NULL,
+                        `errorDetail` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`graphId`) REFERENCES `task_graphs`(`graphId`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_task_nodes_graphId_nodeId` ON `task_nodes` (`graphId`, `nodeId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_task_nodes_status` ON `task_nodes` (`status`)")
             }
         }
     }

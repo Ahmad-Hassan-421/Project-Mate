@@ -2,6 +2,8 @@ package dev.mate.assistant
 
 import android.content.Context
 import dev.mate.commands.*
+import dev.mate.dag.DagBuilder
+import dev.mate.dag.DagValidator
 import java.time.ZoneId
 
 /** Executes local Reminders, Notes, and Routines against MateTasksStore. */
@@ -16,8 +18,8 @@ internal class TasksExecutor(private val app: MateApp) {
             return Reply("Specify a valid time like ‘at 3:00 pm’ or ‘in 15 minutes’.", false)
         }
         val steps = command.stepsRaw.map(String::trim).filter(String::isNotBlank)
-        if (steps.isEmpty() || steps.size > 10) {
-            return Reply("A scheduled chain needs 1 to 10 supported commands.", false)
+        if (steps.isEmpty() || steps.size > DagValidator.MAX_NODES) {
+            return Reply("A scheduled workflow needs 1 to ${DagValidator.MAX_NODES} supported commands.", false)
         }
         var explicitApp: String? = null
         val parsed = AgentParser.parseChainSteps(steps).map { step ->
@@ -58,6 +60,14 @@ internal class TasksExecutor(private val app: MateApp) {
             createdAt = requestedAt
         )
         val id = dao.insertChain(entity)
+        val dag = DagBuilder.fromCommands(
+            graphId = "chain-$id",
+            title = title,
+            commands = parsed,
+            reasonerV2 = app.auton.reasonerV2,
+            registry = app.auton.toolRegistry
+        )
+        RoomDagStoreAdapter(app).saveGraphWithChain(dag, scheduledChainId = id)
         ReminderScheduler.scheduleChain(app, entity.copy(id = id))
         val whenLabel = ReminderScheduler.formatTrigger(triggerAt, zone)
         val timing = if (ReminderScheduler.exactAlarmsAllowed(app)) "" else " Android may delay it without exact-alarm access."

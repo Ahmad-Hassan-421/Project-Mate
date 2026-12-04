@@ -3,6 +3,7 @@ package dev.mate.assistant
 import android.app.KeyguardManager
 import android.content.Context
 import dev.mate.commands.*
+import dev.mate.dag.*
 import dev.mate.tools.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +28,18 @@ class ActionOrchestrator(private val app: MateApp) {
     private val deviceControl by lazy { DeviceControlExecutor(app) }
     private val bannedManager by lazy { BannedPeopleManager(app) }
     private val cloudGateway by lazy { OfflineCloudGateway(app) }
+    internal val subagentRegistry = SubagentRegistry()
+    private val dagStore by lazy { RoomDagStoreAdapter(app) }
+    internal val dagEngine by lazy {
+        DagExecutionEngine(
+            store = dagStore,
+            toolRegistry = app.auton.toolRegistry,
+            subagentRegistry = subagentRegistry,
+            notifyCallback = { title, message ->
+                ReminderScheduler.notifyUser(app, (System.currentTimeMillis() % 100_000).toInt(), title, message)
+            }
+        )
+    }
     @Volatile private var toolsRegistered = false
     private val toolCallbacks = object : ToolHostCallbacks {
         override fun androidContext(ctx: ToolExecutionContext): Context =
@@ -77,6 +90,7 @@ class ActionOrchestrator(private val app: MateApp) {
                     deviceControl = deviceControl,
                     bannedManager = bannedManager
                 )
+                MateSubagents.registerAll(app, subagentRegistry, app.auton.toolRegistry)
                 toolsRegistered = true
             }
         }
@@ -88,8 +102,7 @@ class ActionOrchestrator(private val app: MateApp) {
     private var running: Job? = null
     @Volatile private var cancelling = false
     private var pending: PendingInput? = null
-    private var remainingCompound: List<AgentCommand> = emptyList()
-    private var compoundExpectedApp: String? = null
+    private var pausedDagGraphId: String? = null
     @Volatile private var runningScheduled = false
     private var appChoices = emptyList<LaunchableApp>()
     private var appChoiceUntil = 0L
@@ -131,8 +144,7 @@ class ActionOrchestrator(private val app: MateApp) {
         preview = ""
         plan = ""
         pending = null
-        remainingCompound = emptyList()
-        compoundExpectedApp = null
+        pausedDagGraphId = null
         appChoices = emptyList()
         app.reader.stop(resumeVoice = false)
         MateControls.active?.contextualTasks?.clear()
@@ -290,8 +302,7 @@ class ActionOrchestrator(private val app: MateApp) {
                             app.reader.choose(number)
                         } else if(waiting?.kind=="select" && parsed !is AgentCommand.Select && parsed !is AgentCommand.Unknown) {
                             pending=null
-                            remainingCompound = emptyList()
-                            compoundExpectedApp = null
+                            pausedDagGraphId = null
                             waiting.owner?.let { dao.finish(it,"Selection superseded.",false,"Cancelled","") }
                             MateControls.active?.explorer?.cancel()
                             perform(context,parsed,requestId,fromVoice,thread)
@@ -311,12 +322,14 @@ class ActionOrchestrator(private val app: MateApp) {
                                 performPlan(context, autonPlan, requestId, fromVoice, thread)
                             }
                         }
-                        if (primary.completed && !awaitingInput && remainingCompound.isNotEmpty()) {
-                            val continuation = remainingCompound
-                            val priorExpected = compoundExpectedApp
-                            remainingCompound = emptyList()
-                            compoundExpectedApp = null
-                            runCompoundSteps(context, continuation, requestId, fromVoice, thread, priorExpected, primary)
+                        val pausedId = pausedDagGraphId
+                        if (primary.completed && !awaitingInput && pausedId != null) {
+                            pausedDagGraphId = null
+                            val ctx = buildToolContext(context, requestId, fromVoice, thread)
+                            val resumed = dagEngine.resumeGraph(pausedId, ctx) { node ->
+                                prepareUiNode(node)
+                            }
+                            Reply(resumed.summary, resumed.status == DagGraphStatus.SUCCEEDED)
                         } else primary
                     }
                     val status = when { result.body == WAITING -> "Awaiting confirmation"; awaitingInput -> "Awaiting input"; result.completed -> "Completed"; result.dispatched -> "Unverified"; else -> "Failed" }
@@ -443,7 +456,21 @@ class ActionOrchestrator(private val app: MateApp) {
                     null
                 }
                 runningScheduled = true
-                val reply = runCompoundSteps(context, parsed, reqId, false, "scheduled-chains")
+                val ctx = buildToolContext(context, reqId, false, "scheduled-chains")
+                val existingGraph = dagStore.loadGraph("chain-${chain.id}")
+                val dagRes = if (existingGraph != null && existingGraph.status != DagGraphStatus.SUCCEEDED) {
+                    dagEngine.resumeGraph(existingGraph.graphId, ctx) { node -> prepareUiNode(node) }
+                } else {
+                    val graph = DagBuilder.fromCommands(
+                        graphId = "chain-${chain.id}-${System.currentTimeMillis()}",
+                        title = chain.title,
+                        commands = parsed,
+                        reasonerV2 = app.auton.reasonerV2,
+                        registry = app.auton.toolRegistry
+                    )
+                    dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
+                }
+                val reply = Reply(dagRes.summary, dagRes.status == DagGraphStatus.SUCCEEDED)
                 runningScheduled = false
                 if (needsUi && context !is android.app.Activity && MateControls.active != null) {
                     delay(300)
@@ -467,61 +494,59 @@ class ActionOrchestrator(private val app: MateApp) {
     }
 
     internal suspend fun executeRoutineSteps(context: Context, steps: List<AgentCommand>, thread: String): Reply {
+        ensureToolsRegistered()
         val stepId = currentRequest ?: UUID.randomUUID().toString()
-        return runCompoundSteps(context, steps, stepId, false, thread)
+        val graph = DagBuilder.fromCommands(
+            graphId = "routine-$stepId-${System.currentTimeMillis()}",
+            title = "Routine",
+            commands = steps,
+            reasonerV2 = app.auton.reasonerV2,
+            registry = app.auton.toolRegistry
+        )
+        val ctx = buildToolContext(context, stepId, false, thread)
+        val res = dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
+        return Reply(res.summary, res.status == DagGraphStatus.SUCCEEDED)
     }
 
-    private suspend fun runCompoundSteps(
+    internal suspend fun resumePendingDagGraphs(context: Context) {
+        ensureToolsRegistered()
+        val locked = app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
+        if (locked) return
+        val pendingGraphs = app.tasksStore.tasks().incompleteGraphs()
+            .filter { it.scheduledChainId == null && it.status == DagGraphStatus.PAUSED_UNLOCK.name }
+        for (g in pendingGraphs) {
+            val ctx = buildToolContext(context, g.graphId, false, "dag-resume")
+            dagEngine.resumeGraph(g.graphId, ctx) { node -> prepareUiNode(node) }
+        }
+    }
+
+    private suspend fun prepareUiNode(node: DagNodeSpec) {
+        if (node.toolOrSubagentId != "app.launch") {
+            delay(300)
+            MateControls.active?.explorer?.understanding?.invalidate()
+        }
+        update(ExecutionState.RUNNING, node.title)
+    }
+
+    private suspend fun executeDagCommands(
         context: Context,
         actions: List<AgentCommand>,
         id: String,
         fromVoice: Boolean,
-        thread: String,
-        initialExpectedApp: String? = null,
-        initialResult: Reply = Reply("No action.")
+        thread: String
     ): Reply {
-        var result = initialResult
-        var expectedApp = initialExpectedApp
-        for ((index, step) in actions.withIndex()) {
-            plan = "Remaining actions: " + actions.drop(index).joinToString(", ") {
-                when (it) {
-                    is AgentCommand.Open -> if (app.preferences.privacyMode) "open the requested app" else "open ${it.name.take(80)}"
-                    is AgentCommand.Type -> "enter the specified text"
-                    is AgentCommand.Select -> "select the specified control"
-                    is AgentCommand.AppSearch -> "use the current app’s search"
-                    else -> it.javaClass.simpleName.lowercase()
-                }
-            } + "."
-            if (step is AgentCommand.Open) {
-                val apps = InstalledApps(context)
-                expectedApp = if (apps.blocked(step.name)) null else apps.resolve(step.name).singleOrNull()?.packageName
-            }
-            if (step !is AgentCommand.Open && step !is AgentCommand.Close) {
-                delay(300)
-                MateControls.active?.explorer?.understanding?.invalidate()
-                expectedApp?.let { engine().root(setOf(it)) }
-            }
-            val boundStep = if (step is AgentCommand.Communicate && step.app == null && expectedApp != null)
-                step.copy(app = expectedApp) else step
-            result = perform(context, boundStep, id, fromVoice, thread)
-            if (awaitingInput) {
-                remainingCompound = actions.drop(index + 1)
-                compoundExpectedApp = expectedApp
-                return result
-            }
-            if (!result.completed) return result
-            if (step is AgentCommand.Close || step == AgentCommand.Home || step == AgentCommand.Back) expectedApp = null
-            else if (step is AgentCommand.Select) {
-                val livePkg = MateControls.active?.currentPackage()
-                if (livePkg != null && livePkg != app.packageName && !AppAccessPolicy.blocksPackage(livePkg)) {
-                    expectedApp = livePkg
-                }
-            }
-            if (step is AgentCommand.Open && index < actions.lastIndex && expectedApp != null &&
-                MateControls.active?.explorer?.awaitReady(expectedApp) == false)
-                return Reply("The requested app screen did not become stable. Try after it finishes loading.", false)
-        }
-        return result
+        ensureToolsRegistered()
+        val graph = DagBuilder.fromCommands(
+            graphId = "cmd-$id",
+            title = "Workflow (${actions.size} steps)",
+            commands = actions,
+            reasonerV2 = app.auton.reasonerV2,
+            registry = app.auton.toolRegistry
+        )
+        val ctx = buildToolContext(context, id, fromVoice, thread)
+        val res = dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
+        if (res.awaitingInput) pausedDagGraphId = graph.graphId
+        return Reply(res.summary, res.status == DagGraphStatus.SUCCEEDED)
     }
 
     private suspend fun performPlan(
@@ -577,7 +602,7 @@ class ActionOrchestrator(private val app: MateApp) {
 
     private suspend fun perform(context: Context, command: AgentCommand, id: String, fromVoice: Boolean, thread: String = ""): Reply {
         ensureToolsRegistered()
-        if (command is AgentCommand.Compound) return runCompoundSteps(context, command.actions, id, fromVoice, thread)
+        if (command is AgentCommand.Compound) return executeDagCommands(context, command.actions, id, fromVoice, thread)
         update(ExecutionState.RUNNING, if (command is AgentCommand.ScheduledChain) "Preparing scheduled command" else command.javaClass.simpleName)
         if (command !is AgentCommand.Utility && command !is AgentCommand.Explore)
             MateControls.active?.contextualTasks?.forgetEdit()

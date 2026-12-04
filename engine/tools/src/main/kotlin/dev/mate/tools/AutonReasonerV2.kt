@@ -289,6 +289,61 @@ class AutonReasonerV2(
                 base["name"] = command.name
             }
             is AgentCommand.Explore -> base["mode"] = command.mode
+            is AgentCommand.Select -> command.label?.let { base["label"] = it }
+            is AgentCommand.ElementAction -> {
+                base["verb"] = command.verb
+                base["label"] = command.label
+            }
+            is AgentCommand.Type -> {
+                command.text?.let { base["text"] = it }
+                base["replace"] = command.replace
+                command.field?.let { base["field"] = it }
+            }
+            is AgentCommand.AppSearch -> base["query"] = command.query
+            is AgentCommand.Swipe -> {
+                base["navKind"] = "swipe"
+                base["direction"] = command.direction
+            }
+            is AgentCommand.Scroll -> {
+                base["navKind"] = "scroll"
+                base["direction"] = command.direction
+                base["small"] = command.small
+            }
+            AgentCommand.Submit -> base["navKind"] = "submit"
+            AgentCommand.Back -> base["navKind"] = "back"
+            AgentCommand.Home -> base["navKind"] = "home"
+            is AgentCommand.Search -> {
+                base["queryKind"] = "search"
+                command.query?.let { base["query"] = it }
+            }
+            is AgentCommand.Gemini -> {
+                base["queryKind"] = "gemini"
+                command.query?.let { base["query"] = it }
+            }
+            is AgentCommand.ReadFrom -> {
+                base["readKind"] = "from"
+                base["target"] = command.target
+            }
+            is AgentCommand.ReadChoice -> {
+                base["readKind"] = "choice"
+                base["number"] = command.number
+            }
+            AgentCommand.Read -> base["readKind"] = "read"
+            AgentCommand.ReadMore -> base["readKind"] = "more"
+            AgentCommand.Repeat -> base["readKind"] = "repeat"
+            is AgentCommand.Goal -> {
+                base["objective"] = command.objective
+                command.targetLabel?.let { base["targetLabel"] = it }
+                command.scrollDirection?.let { base["scrollDirection"] = it }
+                base["maxSteps"] = command.maxSteps
+            }
+            is AgentCommand.Alias -> {
+                base["action"] = command.action
+                base["alias"] = command.alias
+                command.target?.let { base["target"] = it }
+            }
+            is AgentCommand.Utility -> base["name"] = command.name
+            is AgentCommand.Clarify -> base["question"] = command.question
             else -> {}
         }
         return base

@@ -514,6 +514,9 @@ internal object MateToolRegistrar {
 
         override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
             val cmd = params.rawMap()["command"] as? AgentCommand.Alias
+                ?: params.string("alias")?.let { alias ->
+                    AgentCommand.Alias(params.string("action") ?: "control", alias, params.string("target"))
+                }
                 ?: return ToolResult(false, "Specify the alias details.", errorCode = "INVALID_ALIAS")
             return host.handleAlias(host.androidContext(ctx), cmd).toToolResult()
         }
@@ -596,6 +599,7 @@ internal object MateToolRegistrar {
 
         override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
             val cmd = params.rawMap()["command"] as? AgentCommand.ElementAction
+                ?: params.string("label")?.let { AgentCommand.ElementAction(params.string("verb") ?: "click", it) }
                 ?: return ToolResult(false, "Specify the action and element label.")
             val res = host.engine().service.explorer.select(cmd.label, cmd.verb)
             val awaiting = MateControls.active?.explorer?.awaitingChoice == true
@@ -634,7 +638,11 @@ internal object MateToolRegistrar {
 
         override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
             val e = host.engine()
-            val cmd = params.rawMap()["command"] as? AgentCommand.Type ?: AgentCommand.Type(params.string("text"))
+            val cmd = params.rawMap()["command"] as? AgentCommand.Type ?: AgentCommand.Type(
+                text = params.string("text"),
+                replace = params.boolean("replace") ?: false,
+                field = params.string("field")
+            )
             return if (cmd.text == null) {
                 e.focus()
                 host.openSlot("dictation", setOf(e.pkg()))
@@ -681,7 +689,14 @@ internal object MateToolRegistrar {
                 AgentCommand.Submit -> e.submit(null, false).toToolResult()
                 AgentCommand.Back -> e.navigate(false).toToolResult()
                 AgentCommand.Home -> e.navigate(true).toToolResult()
-                else -> ToolResult(false, "Unsupported navigation command.")
+                else -> when (params.string("navKind")) {
+                    "swipe" -> e.move(params.string("direction") ?: "left", false).toToolResult()
+                    "scroll" -> e.move(params.string("direction") ?: "down", true, params.boolean("small") ?: false).toToolResult()
+                    "submit" -> e.submit(null, false).toToolResult()
+                    "back" -> e.navigate(false).toToolResult()
+                    "home" -> e.navigate(true).toToolResult()
+                    else -> ToolResult(false, "Unsupported navigation command.")
+                }
             }
         }
     }
@@ -704,7 +719,13 @@ internal object MateToolRegistrar {
                 AgentCommand.Repeat -> host.continueReading(more = false).toToolResult()
                 is AgentCommand.ReadFrom -> app.reader.read(host.engine().service, cmd.target).toToolResult()
                 is AgentCommand.ReadChoice -> app.reader.choose(cmd.number).toToolResult()
-                else -> app.reader.read(host.engine().service).toToolResult()
+                else -> when (params.string("readKind")) {
+                    "more" -> host.continueReading(more = true).toToolResult()
+                    "repeat" -> host.continueReading(more = false).toToolResult()
+                    "from" -> app.reader.read(host.engine().service, params.requiredString("target")).toToolResult()
+                    "choice" -> app.reader.choose(params.int("number") ?: 1).toToolResult()
+                    else -> app.reader.read(host.engine().service).toToolResult()
+                }
             }
         }
     }
@@ -720,11 +741,16 @@ internal object MateToolRegistrar {
         override val requiresForeground = true
         override val requiresNetwork = false
 
-        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult =
-            GoalPlanner(app, host.engine().service).execute(
-                params.rawMap()["command"] as AgentCommand.Goal,
-                ctx.requestId
-            ).toToolResult()
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val goal = params.rawMap()["command"] as? AgentCommand.Goal
+                ?: AgentCommand.Goal(
+                    objective = params.string("objective") ?: "find",
+                    targetLabel = params.string("targetLabel"),
+                    scrollDirection = params.string("scrollDirection"),
+                    maxSteps = params.int("maxSteps") ?: 6
+                )
+            return GoalPlanner(app, host.engine().service).execute(goal, ctx.requestId).toToolResult()
+        }
     }
 
     private fun externalQueryTool(app: MateApp, host: ToolHostCallbacks) = object : AgentTool {
@@ -741,10 +767,15 @@ internal object MateToolRegistrar {
         override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
             val cmd = params.rawMap()["command"]
             val e = host.engine()
-            val controller: QueryController = if (cmd is AgentCommand.Search) GoogleSearchController(app, e) else GeminiAppController(app, e)
+            val isGoogle = cmd is AgentCommand.Search || params.string("queryKind") == "search"
+            val controller: QueryController = if (isGoogle) GoogleSearchController(app, e) else GeminiAppController(app, e)
             host.updatePhase(ExecutionState.LAUNCHING_TARGET_APP, "Opening ${controller.name}…")
             controller.prepare(host.androidContext(ctx))
-            val query = if (cmd is AgentCommand.Search) cmd.query else (cmd as? AgentCommand.Gemini)?.query
+            val query = when (cmd) {
+                is AgentCommand.Search -> cmd.query
+                is AgentCommand.Gemini -> cmd.query
+                else -> params.string("query")
+            }
             if (query == null) {
                 host.openSlot("query", controller.packages, controller)
                 return ToolResult(true, "Say your question, or say type and then dictate.", awaitingInput = true)
