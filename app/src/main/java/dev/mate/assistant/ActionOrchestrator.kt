@@ -1,12 +1,13 @@
 package dev.mate.assistant
 
+import android.app.KeyguardManager
 import android.content.Context
 import dev.mate.commands.*
+import dev.mate.dag.*
+import dev.mate.tools.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
-import java.time.Clock
-import java.util.Locale
 import java.util.UUID
 
 enum class ExecutionState {
@@ -21,12 +22,82 @@ class ActionOrchestrator(private val app: MateApp) {
     val description = MutableStateFlow("")
     private val lock = Mutex()
     private val communication = CommunicationActions(app)
-    internal val memory = SessionMemory()
+    internal val memory get() = app.memoryEngine.workingContext.session
     private var memoryThread: String? = null
     private val tasksExecutor by lazy { TasksExecutor(app) }
     private val deviceControl by lazy { DeviceControlExecutor(app) }
     private val bannedManager by lazy { BannedPeopleManager(app) }
-    private val cloudGateway by lazy { OfflineCloudGateway(app) }
+    internal val subagentRegistry = SubagentRegistry()
+    private val dagStore by lazy { RoomDagStoreAdapter(app) }
+    internal val dagEngine by lazy {
+        DagExecutionEngine(
+            store = dagStore,
+            toolRegistry = app.auton.toolRegistry,
+            subagentRegistry = subagentRegistry,
+            notifyCallback = { title, message ->
+                ReminderScheduler.notifyUser(app, (System.currentTimeMillis() % 100_000).toInt(), title, message)
+            }
+        )
+    }
+    @Volatile private var toolsRegistered = false
+    private val toolCallbacks = object : ToolHostCallbacks {
+        override fun androidContext(ctx: ToolExecutionContext): Context =
+            (ctx.extras["androidContext"] as? Context) ?: app
+        override fun engine(): AccessibilityEngine = this@ActionOrchestrator.engine()
+        override fun openSlot(kind: String, pkg: Set<String>, controller: QueryController?, verb: String) =
+            slot(kind, pkg, controller, verb)
+        override fun stageAppChoices(candidates: List<LaunchableApp>, controls: MateControls) {
+            appChoices = candidates.take(12)
+            appChoiceUntil = android.os.SystemClock.elapsedRealtime() + 30000
+            controls.assistantPanel.choose("Choose an app", appChoices.map { it.label }) { index ->
+                controls.runPanelCommand("select " + (index + 1))
+            }
+        }
+        override fun continueReading(more: Boolean): Reply {
+            engine().root(setOf(readingPackage))
+            check(readingLines.isNotEmpty()) { "There is no current reading to continue." }
+            if (more) {
+                val next = readingLines.drop(readOffset).take(app.preferences.lines)
+                check(next.isNotEmpty()) { "No more captured lines are available." }
+                readOffset += next.size
+                lastRead = next.joinToString("\n")
+            }
+            return Reply(lastRead)
+        }
+        override fun handleAlias(context: Context, command: AgentCommand.Alias): Reply =
+            this@ActionOrchestrator.handleAlias(context, command)
+        override fun recentApp(nowMs: Long): String? = memory.recentApp(nowMs)
+        override suspend fun updatePhase(next: ExecutionState, message: String) = phase(next, message)
+        override suspend fun handleUtilityCommand(command: AgentCommand.Utility): Reply = when (command.name) {
+            "where" -> engine().service.explorer.where()
+            "undo" -> {
+                val uiUndo = runCatching { engine().service.contextualTasks.undo() }.getOrNull()
+                if (uiUndo != null && uiUndo.completed) uiUndo else app.autonomy.undoLastReversible()
+            }
+            "bookmark" -> app.reader.savePosition()
+            "resume" -> app.reader.resumePosition()
+            else -> Reply("That assistant command is unavailable here.", false)
+        }
+    }
+    private fun ensureToolsRegistered() {
+        if (toolsRegistered) return
+        synchronized(this) {
+            if (!toolsRegistered) {
+                MateToolRegistrar.registerAll(
+                    registry = app.auton.toolRegistry,
+                    app = app,
+                    host = toolCallbacks,
+                    communication = communication,
+                    tasksExecutor = tasksExecutor,
+                    deviceControl = deviceControl,
+                    bannedManager = bannedManager
+                )
+                MateSubagents.registerAll(app, subagentRegistry, app.auton.toolRegistry)
+                app.network.connectors.registerBuiltInNetworkTools()
+                toolsRegistered = true
+            }
+        }
+    }
     private var preview = ""
     private var plan = ""
     private val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -34,8 +105,7 @@ class ActionOrchestrator(private val app: MateApp) {
     private var running: Job? = null
     @Volatile private var cancelling = false
     private var pending: PendingInput? = null
-    private var remainingCompound: List<AgentCommand> = emptyList()
-    private var compoundExpectedApp: String? = null
+    private var pausedDagGraphId: String? = null
     @Volatile private var runningScheduled = false
     private var appChoices = emptyList<LaunchableApp>()
     private var appChoiceUntil = 0L
@@ -58,7 +128,7 @@ class ActionOrchestrator(private val app: MateApp) {
 
     internal fun clearSensitiveState() {
         cancel()
-        memory.clear()
+        app.memoryEngine.workingContext.clear()
         MateNotificationListener.clear()
         readingPackage = ""
         readingLines = emptyList()
@@ -77,8 +147,7 @@ class ActionOrchestrator(private val app: MateApp) {
         preview = ""
         plan = ""
         pending = null
-        remainingCompound = emptyList()
-        compoundExpectedApp = null
+        pausedDagGraphId = null
         appChoices = emptyList()
         app.reader.stop(resumeVoice = false)
         MateControls.active?.contextualTasks?.clear()
@@ -169,17 +238,30 @@ class ActionOrchestrator(private val app: MateApp) {
                 running = currentCoroutineContext()[Job]
                 val currentPkg = MateControls.active?.currentPackage().orEmpty()
                 if (memoryThread != thread) {
-                    memory.clear()
+                    app.memoryEngine.workingContext.switchThread(thread)
                     memoryThread = thread
                 }
+                if (!preferences.privacyMode) {
+                    app.memoryEngine.workingContext.updateScreen(currentPkg)
+                }
+                ensureToolsRegistered()
                 val autonPlan = if (awaitingInput) {
-                    AutonPlan(quickParsed, raw, AutonThought(intentSummary = quickParsed.javaClass.simpleName, planSteps = listOf("Await input")))
+                    AutonV2Plan(
+                        command = quickParsed,
+                        resolvedInput = raw,
+                        thought = AutonThought(
+                            model = AutonReasonerV2.MODEL_NAME,
+                            intentSummary = quickParsed.javaClass.simpleName,
+                            planSteps = listOf("Await input")
+                        ),
+                        tier = 1
+                    )
                 } else {
                     app.auton.plan(raw, currentPkg, memory)
                 }
                 val parsed = autonPlan.command
                 val effectiveRaw = autonPlan.resolvedInput
-                app.diagnostics.note("Auton 1.0 parsed " + parsed.javaClass.simpleName)
+                app.diagnostics.note("${AutonReasonerV2.MODEL_NAME} (Tier ${autonPlan.tier}) parsed " + parsed.javaClass.simpleName)
                 currentRequest = requestId
                 val isPayload = awaitingInput
                 val displayCommand = when {
@@ -193,14 +275,14 @@ class ActionOrchestrator(private val app: MateApp) {
                 if (!preferences.privacyMode && !isPayload) {
                     dao.step(ExecutionStep(
                         requestId = requestId,
-                        action = AutonReasoner.MODEL_NAME,
+                        action = AutonReasonerV2.MODEL_NAME,
                         targetPackage = currentPkg,
                         status = autonPlan.thought.summaryText(),
                         createdAt = System.currentTimeMillis()
                     ))
                 }
                 try {
-                    update(ExecutionState.UNDERSTANDING, "Auton 1.0 thinking…")
+                    update(ExecutionState.UNDERSTANDING, "Auton 2.0 thinking…")
                     val result = withTimeout(100000) {
                         val waiting = pending
                         val number = when (parsed) {
@@ -223,8 +305,7 @@ class ActionOrchestrator(private val app: MateApp) {
                             app.reader.choose(number)
                         } else if(waiting?.kind=="select" && parsed !is AgentCommand.Select && parsed !is AgentCommand.Unknown) {
                             pending=null
-                            remainingCompound = emptyList()
-                            compoundExpectedApp = null
+                            pausedDagGraphId = null
                             waiting.owner?.let { dao.finish(it,"Selection superseded.",false,"Cancelled","") }
                             MateControls.active?.explorer?.cancel()
                             perform(context,parsed,requestId,fromVoice,thread)
@@ -238,14 +319,20 @@ class ActionOrchestrator(private val app: MateApp) {
                                     controls?.explorer?.awaitingChoice == true ||
                                     (controls?.explorer?.hasContext == true && controls.explorer.canMatch(effectiveRaw.trim()))
                                 )) AgentCommand.Select(effectiveRaw.trim()) else parsed
-                            perform(context, resolved, requestId, fromVoice, thread)
+                            if (resolved !== parsed || autonPlan.tier == 1) {
+                                perform(context, resolved, requestId, fromVoice, thread)
+                            } else {
+                                performPlan(context, autonPlan, requestId, fromVoice, thread)
+                            }
                         }
-                        if (primary.completed && !awaitingInput && remainingCompound.isNotEmpty()) {
-                            val continuation = remainingCompound
-                            val priorExpected = compoundExpectedApp
-                            remainingCompound = emptyList()
-                            compoundExpectedApp = null
-                            runCompoundSteps(context, continuation, requestId, fromVoice, thread, priorExpected, primary)
+                        val pausedId = pausedDagGraphId
+                        if (primary.completed && !awaitingInput && pausedId != null) {
+                            pausedDagGraphId = null
+                            val ctx = buildToolContext(context, requestId, fromVoice, thread)
+                            val resumed = dagEngine.resumeGraph(pausedId, ctx) { node ->
+                                prepareUiNode(node)
+                            }
+                            Reply(resumed.summary, resumed.status == DagGraphStatus.SUCCEEDED)
                         } else primary
                     }
                     val status = when { result.body == WAITING -> "Awaiting confirmation"; awaitingInput -> "Awaiting input"; result.completed -> "Completed"; result.dispatched -> "Unverified"; else -> "Failed" }
@@ -253,6 +340,10 @@ class ActionOrchestrator(private val app: MateApp) {
                         result.completed, status, MateControls.active?.currentPackage().orEmpty())
                     if (!result.completed) app.diagnostics.fail(if (preferences.privacyMode || privatePayload(parsed)) safeFailure(parsed, result.body) else result.body)
                     app.auton.learnOutcome(raw, effectiveRaw, parsed, currentPkg, result.completed, result.body)
+                    if (!preferences.privacyMode && !isPayload) {
+                        app.memoryEngine.workingContext.recordObservation(parsed.javaClass.simpleName, result.body)
+                        app.memoryEngine.captureFromUtterance(raw, result.body, requestId, result.completed)
+                    }
                     update(if(awaitingInput) ExecutionState.AWAITING_INPUT else if (result.completed) ExecutionState.COMPLETED else ExecutionState.FAILED, result.body.take(90))
                     result.body
                 } catch (cancel: CancellationException) {
@@ -368,7 +459,21 @@ class ActionOrchestrator(private val app: MateApp) {
                     null
                 }
                 runningScheduled = true
-                val reply = runCompoundSteps(context, parsed, reqId, false, "scheduled-chains")
+                val ctx = buildToolContext(context, reqId, false, "scheduled-chains")
+                val existingGraph = dagStore.loadGraph("chain-${chain.id}")
+                val dagRes = if (existingGraph != null && existingGraph.status != DagGraphStatus.SUCCEEDED) {
+                    dagEngine.resumeGraph(existingGraph.graphId, ctx) { node -> prepareUiNode(node) }
+                } else {
+                    val graph = DagBuilder.fromCommands(
+                        graphId = "chain-${chain.id}-${System.currentTimeMillis()}",
+                        title = chain.title,
+                        commands = parsed,
+                        reasonerV2 = app.auton.reasonerV2,
+                        registry = app.auton.toolRegistry
+                    )
+                    dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
+                }
+                val reply = Reply(dagRes.summary, dagRes.status == DagGraphStatus.SUCCEEDED)
                 runningScheduled = false
                 if (needsUi && context !is android.app.Activity && MateControls.active != null) {
                     delay(300)
@@ -392,177 +497,152 @@ class ActionOrchestrator(private val app: MateApp) {
     }
 
     internal suspend fun executeRoutineSteps(context: Context, steps: List<AgentCommand>, thread: String): Reply {
+        ensureToolsRegistered()
         val stepId = currentRequest ?: UUID.randomUUID().toString()
-        return runCompoundSteps(context, steps, stepId, false, thread)
+        val graph = DagBuilder.fromCommands(
+            graphId = "routine-$stepId-${System.currentTimeMillis()}",
+            title = "Routine",
+            commands = steps,
+            reasonerV2 = app.auton.reasonerV2,
+            registry = app.auton.toolRegistry
+        )
+        val ctx = buildToolContext(context, stepId, false, thread)
+        val res = dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
+        return Reply(res.summary, res.status == DagGraphStatus.SUCCEEDED)
     }
 
-    private suspend fun runCompoundSteps(
+    internal suspend fun resolveDagApproval(graphId: String, nodeId: String, approved: Boolean): DagExecutionResult? {
+        ensureToolsRegistered()
+        val ctx = buildToolContext(app, graphId, false, "approval-resume")
+        return if (approved) {
+            dagEngine.resumeGraph(graphId, ctx, approvedNodeIds = setOf(nodeId)) { node -> prepareUiNode(node) }
+        } else {
+            dagEngine.resumeGraph(graphId, ctx, rejectedNodeIds = setOf(nodeId)) { node -> prepareUiNode(node) }
+        }
+    }
+
+    internal suspend fun resumePendingDagGraphs(context: Context) {
+        ensureToolsRegistered()
+        val locked = app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
+        if (locked) return
+        val pendingGraphs = app.tasksStore.tasks().incompleteGraphs()
+            .filter { it.scheduledChainId == null && it.status == DagGraphStatus.PAUSED_UNLOCK.name }
+        for (g in pendingGraphs) {
+            val ctx = buildToolContext(context, g.graphId, false, "dag-resume")
+            dagEngine.resumeGraph(g.graphId, ctx) { node -> prepareUiNode(node) }
+        }
+    }
+
+    private suspend fun prepareUiNode(node: DagNodeSpec) {
+        if (node.toolOrSubagentId != "app.launch") {
+            delay(300)
+            MateControls.active?.explorer?.understanding?.invalidate()
+        }
+        update(ExecutionState.RUNNING, node.title)
+    }
+
+    private suspend fun executeDagCommands(
         context: Context,
         actions: List<AgentCommand>,
         id: String,
         fromVoice: Boolean,
-        thread: String,
-        initialExpectedApp: String? = null,
-        initialResult: Reply = Reply("No action.")
+        thread: String
     ): Reply {
-        var result = initialResult
-        var expectedApp = initialExpectedApp
-        for ((index, step) in actions.withIndex()) {
-            plan = "Remaining actions: " + actions.drop(index).joinToString(", ") {
-                when (it) {
-                    is AgentCommand.Open -> if (app.preferences.privacyMode) "open the requested app" else "open ${it.name.take(80)}"
-                    is AgentCommand.Type -> "enter the specified text"
-                    is AgentCommand.Select -> "select the specified control"
-                    is AgentCommand.AppSearch -> "use the current app’s search"
-                    else -> it.javaClass.simpleName.lowercase()
-                }
-            } + "."
-            if (step is AgentCommand.Open) {
-                val apps = InstalledApps(context)
-                expectedApp = if (apps.blocked(step.name)) null else apps.resolve(step.name).singleOrNull()?.packageName
+        ensureToolsRegistered()
+        val graph = DagBuilder.fromCommands(
+            graphId = "cmd-$id",
+            title = "Workflow (${actions.size} steps)",
+            commands = actions,
+            reasonerV2 = app.auton.reasonerV2,
+            registry = app.auton.toolRegistry
+        )
+        val ctx = buildToolContext(context, id, fromVoice, thread)
+        val res = dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
+        if (res.awaitingApprovalNodeId != null) {
+            val pendingNode = dagStore.loadGraph(graph.graphId)?.nodes?.firstOrNull { it.id == res.awaitingApprovalNodeId }
+            if (pendingNode != null) {
+                app.autonomy.enqueueApproval(
+                    graphId = graph.graphId,
+                    nodeId = pendingNode.id,
+                    toolId = pendingNode.toolOrSubagentId,
+                    riskTier = RiskTier.T2,
+                    title = pendingNode.title,
+                    summary = res.summary,
+                    paramsJson = pendingNode.inputTemplateJson
+                )
             }
-            if (step !is AgentCommand.Open && step !is AgentCommand.Close) {
-                delay(300)
-                MateControls.active?.explorer?.understanding?.invalidate()
-                expectedApp?.let { engine().root(setOf(it)) }
-            }
-            val boundStep = if (step is AgentCommand.Communicate && step.app == null && expectedApp != null)
-                step.copy(app = expectedApp) else step
-            result = perform(context, boundStep, id, fromVoice, thread)
-            if (awaitingInput) {
-                remainingCompound = actions.drop(index + 1)
-                compoundExpectedApp = expectedApp
-                return result
-            }
-            if (!result.completed) return result
-            if (step is AgentCommand.Close || step == AgentCommand.Home || step == AgentCommand.Back) expectedApp = null
-            else if (step is AgentCommand.Select) {
-                val livePkg = MateControls.active?.currentPackage()
-                if (livePkg != null && livePkg != app.packageName && !AppAccessPolicy.blocksPackage(livePkg)) {
-                    expectedApp = livePkg
-                }
-            }
-            if (step is AgentCommand.Open && index < actions.lastIndex && expectedApp != null &&
-                MateControls.active?.explorer?.awaitReady(expectedApp) == false)
-                return Reply("The requested app screen did not become stable. Try after it finishes loading.", false)
         }
-        return result
+        if (res.awaitingInput) pausedDagGraphId = graph.graphId
+        return Reply(res.summary, res.status == DagGraphStatus.SUCCEEDED)
+    }
+
+    private suspend fun performPlan(
+        context: Context,
+        plan: AutonV2Plan,
+        id: String,
+        fromVoice: Boolean,
+        thread: String
+    ): Reply {
+        ensureToolsRegistered()
+        val ctx = buildToolContext(context, id, fromVoice, thread)
+        val outcome = app.auton.executePlan(plan, ctx, memory)
+        outcome.trace.forEach { step ->
+            if (!app.preferences.privacyMode) {
+                dao.step(
+                    ExecutionStep(
+                        requestId = id,
+                        action = step.toolId ?: "Auton2.ReAct#${step.stepIndex}",
+                        targetPackage = MateControls.active?.currentPackage().orEmpty(),
+                        status = step.observation?.take(120) ?: step.thought.take(120),
+                        createdAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+        if (plan.command is AgentCommand.CloudQuery && !outcome.success && !ctx.allowNetwork) {
+            return Reply(
+                "Network access is disabled (${app.network.statusBadge()}). Enable Local LAN or Allowlisted Connectors in Settings, or say “tell me …” to use Gemini on your phone.",
+                false
+            )
+        }
+        return Reply(outcome.output, outcome.success, outcome.dispatched)
+    }
+
+    private suspend fun buildToolContext(context: Context, id: String, fromVoice: Boolean, thread: String): ToolExecutionContext {
+        val locked = app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
+        val createdAt = dao.find(id)?.createdAt ?: System.currentTimeMillis()
+        return ToolExecutionContext(
+            threadId = thread,
+            requestId = id,
+            currentPackage = MateControls.active?.currentPackage().orEmpty(),
+            privacyMode = app.preferences.privacyMode,
+            isDeviceLocked = locked,
+            fromVoice = fromVoice,
+            recentApp = if (runningScheduled) null else memory.recentApp(System.currentTimeMillis()),
+            scheduledRunId = id.takeIf { runningScheduled },
+            allowNetwork = app.network.isNetworkEnabled(),
+            extras = mapOf("androidContext" to context, "requestCreatedAt" to createdAt)
+        )
     }
 
     private suspend fun perform(context: Context, command: AgentCommand, id: String, fromVoice: Boolean, thread: String = ""): Reply {
-        if (command is AgentCommand.Compound) return runCompoundSteps(context, command.actions, id, fromVoice, thread)
+        ensureToolsRegistered()
+        if (command is AgentCommand.Compound) return executeDagCommands(context, command.actions, id, fromVoice, thread)
         update(ExecutionState.RUNNING, if (command is AgentCommand.ScheduledChain) "Preparing scheduled command" else command.javaClass.simpleName)
         if (command !is AgentCommand.Utility && command !is AgentCommand.Explore)
             MateControls.active?.contextualTasks?.forgetEdit()
-        val result = when (command) {
-            is AgentCommand.Facts -> answer(command.command, Clock.systemDefaultZone(), Locale.getDefault()) { CommandRunner(app).readBattery() }
-            is AgentCommand.Open -> {
-                val apps = InstalledApps(context)
-                val controls = MateControls.active
-                if (apps.blocked(command.name)) Reply(AppAccessPolicy.denial, false)
-                else {
-                    val candidates = apps.resolve(command.name)
-                    if (candidates.size > 1 && controls != null) {
-                        appChoices = candidates.take(12)
-                        appChoiceUntil = android.os.SystemClock.elapsedRealtime() + 30000
-                        controls.assistantPanel.choose("Choose an app", appChoices.map { it.label }) { index ->
-                            controls.runPanelCommand("select " + (index + 1))
-                        }
-                        Reply(appChoices.take(4).mapIndexed { index, app -> "${index + 1}. ${app.label}" }
-                            .joinToString(" ", prefix = "Choose an app. "))
-                    } else if (candidates.isEmpty() && controls != null && controls.currentPackage() != app.packageName) {
-                        engine().select(command.name)
-                    } else {
-                        update(ExecutionState.LAUNCHING_TARGET_APP, "Opening ${command.name}…")
-                        apps.open(command.name)
-                    }
-                }
-            }
-            is AgentCommand.Communicate -> communication.perform(context, command, fromVoice, scheduledRunId = id.takeIf { runningScheduled },
-                conversationApp = if (runningScheduled) null else memory.recentApp(System.currentTimeMillis()))
-            is AgentCommand.Utility -> when (command.name) {
-                "where" -> engine().service.explorer.where()
-                "undo" -> engine().service.contextualTasks.undo()
-                "bookmark" -> app.reader.savePosition()
-                "resume" -> app.reader.resumePosition()
-                else -> Reply("That assistant command is unavailable here.", false)
-            }
-            is AgentCommand.Close -> InstalledApps(context).close(command.name)
-            is AgentCommand.Swipe -> engine().move(command.direction, false)
-            is AgentCommand.Scroll -> engine().move(command.direction, true, command.small)
-            is AgentCommand.Select -> {
-                val e = engine()
-                if (command.label == null) { slot("select", setOf(e.pkg())); Reply("Which element should I select?") }
-                else {
-                    val result = e.select(command.label!!)
-                    if(e.service.explorer.awaitingChoice) slot("select",setOf(e.pkg()))
-                    if (!result.completed && !result.dispatched && result.body.startsWith("No accessible element") && app.preferences.screenshotFallback && !app.preferences.privacyMode) {
-                        e.service.stage(id, PhoneAction("click", command.label!!))
-                        Reply(WAITING, false, true)
-                    } else result
-                }
-            }
-            is AgentCommand.ElementAction -> engine().service.explorer.select(command.label, command.verb)
-            is AgentCommand.Explore -> engine().service.explorer.describe(command.mode)
-            is AgentCommand.Type -> {
-                val e = engine()
-                if (command.text == null) { e.focus(); slot("dictation", setOf(e.pkg())); Reply("Say the text to enter.") }
-                else e.service.contextualTasks.type(command)
-            }
-            is AgentCommand.AppSearch -> engine().service.contextualTasks.search(command.query)
-            is AgentCommand.ReadFrom -> app.reader.read(engine().service, command.target)
-            is AgentCommand.ReadChoice -> app.reader.choose(command.number)
-            is AgentCommand.Search, is AgentCommand.Gemini -> {
-                val e = engine()
-                val controller: QueryController = if (command is AgentCommand.Search) GoogleSearchController(app, e) else GeminiAppController(app, e)
-                update(ExecutionState.LAUNCHING_TARGET_APP, "Opening ${controller.name}…")
-                controller.prepare(context)
-                val query = if (command is AgentCommand.Search) command.query else (command as AgentCommand.Gemini).query
-                if (query == null) { slot("query", controller.packages, controller); Reply("Say your question, or say type and then dictate.") }
-                else {
-                    update(ExecutionState.ENTERING_TEXT, "Entering question…")
-                    controller.enter(query)
-                    if (app.preferences.autoSubmit) {
-                        update(ExecutionState.WAITING_FOR_RESPONSE, "Waiting for ${controller.name}…")
-                        controller.submit()
-                    } else { slot("submit", controller.packages, controller); Reply("Question entered. Say enter to submit.") }
-                }
-            }
-            AgentCommand.Submit -> engine().submit(null, false)
-            AgentCommand.Back -> engine().navigate(false)
-            AgentCommand.Home -> engine().navigate(true)
-            AgentCommand.Read -> app.reader.read(engine().service)
-            AgentCommand.ReadMore, AgentCommand.Repeat -> {
-                engine().root(setOf(readingPackage))
-                check(readingLines.isNotEmpty()) { "There is no current reading to continue." }
-                if (command == AgentCommand.ReadMore) {
-                    val next = readingLines.drop(readOffset).take(app.preferences.lines)
-                    check(next.isNotEmpty()) { "No more captured lines are available." }
-                    readOffset += next.size
-                    lastRead = next.joinToString("\n")
-                }
-                Reply(lastRead)
-            }
-            is AgentCommand.Calculate -> OfflineCalculator.evaluate(command.expression)?.let { Reply(it) }
-                ?: Reply("I couldn’t evaluate that calculation.", false)
-            is AgentCommand.ScheduledChain -> tasksExecutor.handleScheduledChain(command, memory.recentApp(System.currentTimeMillis()),
-                dao.find(id)?.createdAt ?: System.currentTimeMillis())
-            is AgentCommand.ScheduledBatch -> tasksExecutor.handleScheduledBatch(command, memory.recentApp(System.currentTimeMillis()),
-                dao.find(id)?.createdAt ?: System.currentTimeMillis())
-            is AgentCommand.Clarify -> Reply(command.question, false)
-            is AgentCommand.Ban -> bannedManager.handleCommand(command)
-            is AgentCommand.Reminder -> tasksExecutor.handleReminder(command)
-            is AgentCommand.Note -> tasksExecutor.handleNote(command)
-            is AgentCommand.Routine -> tasksExecutor.handleRoutine(context, command, thread)
-            is AgentCommand.DeviceControl -> deviceControl.execute(context, command)
-            is AgentCommand.Notifications -> MateNotificationListener.active?.handle(command)
-                ?: Reply("Enable Mate notification reader in Android Notification access settings first.", false)
-            is AgentCommand.Alias -> handleAlias(context, command)
-            is AgentCommand.Goal -> GoalPlanner(app, engine().service).execute(command, id)
-            is AgentCommand.CloudQuery -> Reply(cloudGateway.ask(command.prompt, emptyList()).answer ?: "Cloud AI is unavailable.", false)
-            is AgentCommand.Unknown -> Reply(command.explanation, false)
-            else -> Reply("Stopped.", false)
-        }
+        val (toolId, capability) = app.auton.reasonerV2.mapCommandToTarget(command)
+        val plan = AutonV2Plan(
+            command = command,
+            resolvedInput = command.javaClass.simpleName,
+            thought = AutonThought(model = AutonReasonerV2.MODEL_NAME, intentSummary = command.javaClass.simpleName, planSteps = emptyList()),
+            tier = 1,
+            preferredToolId = toolId,
+            preferredCapability = capability
+        )
+        val ctx = buildToolContext(context, id, fromVoice, thread)
+        val outcome = app.auton.executePlan(plan, ctx, memory)
+        val result = Reply(outcome.output, outcome.success, outcome.dispatched)
         recordMemory(command, result)
         if(MateControls.active?.explorer?.awaitingChoice==true && pending==null) slot("select",setOf(engine().pkg()),verb=(command as? AgentCommand.ElementAction)?.verb ?: "click")
         dao.step(ExecutionStep(requestId = id, action = command.javaClass.simpleName,

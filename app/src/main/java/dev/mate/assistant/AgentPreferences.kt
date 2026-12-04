@@ -33,9 +33,44 @@ class AgentPreferences(context: Context) {
     var privacyMode: Boolean
         get() = store.getBoolean("privacyMode", false)
         set(value) { store.edit().putBoolean("privacyMode", value).apply(); notifyChanged() }
-    var fastCommunication: Boolean
-        get() = store.getBoolean("fastCommunication", false)
-        set(value) { store.edit().putBoolean("fastCommunication", value).apply(); notifyChanged() }
+    internal fun consumeLegacyFastCommunicationFlag(): Boolean {
+        val hadLegacy = store.getBoolean("fastCommunication", false)
+        if (hadLegacy) {
+            store.edit().remove("fastCommunication").apply()
+            notifyChanged()
+        }
+        return hadLegacy
+    }
+    var approvalTimeoutMinutes: Int
+        get() = store.getInt("approvalTimeoutMinutes", 15).coerceIn(1, 120)
+        set(value) { store.edit().putInt("approvalTimeoutMinutes", value.coerceIn(1, 120)).apply(); notifyChanged() }
+    var quietStartHour: Int
+        get() = store.getInt("quietStartHour", 22).coerceIn(0, 23)
+        set(value) { store.edit().putInt("quietStartHour", value.coerceIn(0, 23)).apply(); notifyChanged() }
+    var quietEndHour: Int
+        get() = store.getInt("quietEndHour", 7).coerceIn(0, 23)
+        set(value) { store.edit().putInt("quietEndHour", value.coerceIn(0, 23)).apply(); notifyChanged() }
+    var maxProactiveNudgesPerHour: Int
+        get() = store.getInt("maxProactiveNudgesPerHour", 3).coerceIn(1, 12)
+        set(value) { store.edit().putInt("maxProactiveNudgesPerHour", value.coerceIn(1, 12)).apply(); notifyChanged() }
+    var networkMode: String
+        get() = store.getString("networkMode", "OFFLINE_ONLY") ?: "OFFLINE_ONLY"
+        set(value) { store.edit().putString("networkMode", value).apply(); notifyChanged() }
+    var allowlistedHostsRaw: String
+        get() = store.getString("allowlistedHosts", "").orEmpty()
+        set(value) { store.edit().putString("allowlistedHosts", value).apply(); notifyChanged() }
+    var remoteLlmEndpoint: String
+        get() = store.getString("remoteLlmEndpoint", "").orEmpty()
+        set(value) { store.edit().putString("remoteLlmEndpoint", value).apply(); notifyChanged() }
+    var remoteLlmModel: String
+        get() = store.getString("remoteLlmModel", "llama3.2") ?: "llama3.2"
+        set(value) { store.edit().putString("remoteLlmModel", value).apply(); notifyChanged() }
+    var remoteLlmApiKey: String
+        get() = store.getString("remoteLlmApiKey", "").orEmpty()
+        set(value) { store.edit().putString("remoteLlmApiKey", value).apply(); notifyChanged() }
+    var mcpServersRaw: String
+        get() = store.getString("mcpServersRaw", "").orEmpty()
+        set(value) { store.edit().putString("mcpServersRaw", value).apply(); notifyChanged() }
     var defaultMessagingApp: String
         get() = store.getString("defaultMessagingApp", dev.mate.commands.CommunicationPolicy.whatsappPackage).orEmpty()
         set(value) { store.edit().putString("defaultMessagingApp", value).apply(); notifyChanged() }

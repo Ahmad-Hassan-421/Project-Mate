@@ -15,6 +15,7 @@ import dev.mate.commands.Reply
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -35,6 +36,15 @@ class MateNotificationListener : NotificationListenerService() {
         internal val recent = MutableStateFlow<List<NotificationSummary>>(emptyList())
 
         fun clear() { recent.value = emptyList() }
+
+        fun hasReplyableNotificationFor(recipient: String): Boolean {
+            if (active == null) return false
+            val key = CommunicationPolicy.recipientKey(recipient)
+            if (key.isBlank()) return false
+            return recent.value.count {
+                CommunicationPolicy.recipientKey(it.sender) == key && it.replyAction != null
+            } == 1
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -49,6 +59,11 @@ class MateNotificationListener : NotificationListenerService() {
     override fun onListenerDisconnected() {
         if (active === this) active = null
         clear()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scope.cancel()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -154,6 +169,10 @@ class MateNotificationListener : NotificationListenerService() {
         if (bannedPhone != null && bannedPhone.muteMessages) {
             runCatching { cancelNotification(sbn.key) }
             logRecordOnce(app, "Phone", bannedPhone, "Muted message notification")
+            return
+        }
+        if (!sbn.isOngoing && !AppAccessPolicy.blocksPackage(sbn.packageName) && (title.isNotBlank() || text.isNotBlank())) {
+            app.triggerBus.onNotificationPosted(sbn.packageName, title, text)
         }
     }
 
@@ -217,9 +236,15 @@ class MateNotificationListener : NotificationListenerService() {
         val remoteInput = action.remoteInputs?.firstOrNull { it.allowFreeFormInput }
             ?: return Reply("That notification does not support quick reply.", false)
         val controls = MateControls.active
-        if (!app.preferences.fastCommunication) {
-            if (controls == null) return Reply("Enable Mate screen controls or fast communication to confirm replies.", false)
+        val eval = app.autonomy.evaluateTool(
+            toolId = "comms.notification_reply",
+            riskTier = dev.mate.tools.RiskTier.T2,
+            targetScope = "recipient:${chosen.sender}"
+        )
+        if (!eval.canAutoExecute) {
+            if (controls == null) return Reply("Enable Mate screen controls or add a trust rule to confirm replies.", false)
             if (!controls.confirm("Reply to ${chosen.sender}?\n\n$replyText", controls.currentPackage().orEmpty())) {
+                app.autonomy.recordAudit("comms.notification_reply", "Cancelled reply to ${chosen.sender}", "T2", "REJECTED", "Cancelled")
                 return Reply("Cancelled.", false)
             }
         }
@@ -228,8 +253,10 @@ class MateNotificationListener : NotificationListenerService() {
         RemoteInput.addResultsToIntent(action.remoteInputs, fillIn, results)
         return try {
             action.actionIntent.send(this, 0, fillIn)
+            app.autonomy.recordAudit("comms.notification_reply", "Replied to ${chosen.sender}", "T2", eval.decision.name, "Completed")
             Reply("Reply sent to ${chosen.sender}.")
         } catch (_: Exception) {
+            app.autonomy.recordAudit("comms.notification_reply", "Failed reply to ${chosen.sender}", "T2", eval.decision.name, "Failed")
             Reply("Could not send notification reply.", false)
         }
     }

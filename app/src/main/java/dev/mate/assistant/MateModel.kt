@@ -2,14 +2,7 @@ package dev.mate.assistant
 
 import android.app.Application
 import android.app.Activity
-import android.app.KeyguardManager
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.provider.Settings
-import android.content.IntentFilter
-import android.os.BatteryManager
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
@@ -18,8 +11,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import java.time.Clock
-import java.util.Locale
 import java.util.UUID
 
 const val WAITING = "Open the target app and tap the Mate accessibility shortcut within 90 seconds."
@@ -27,38 +18,27 @@ const val WAITING = "Open the target app and tap the Mate accessibility shortcut
 class MateApp : Application() {
     private val writes = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
     internal val schedulerRecovery by lazy {
-        writes.async { tasksStore.tasks().recoverInterruptedChains() }
+        writes.async {
+            tasksStore.tasks().recoverInterruptedChains()
+            tasksStore.tasks().recoverInterruptedGraphs()
+        }
     }
     override fun onCreate() {
         super.onCreate()
         preferences.recordVoiceActivation(false)
         val started = System.currentTimeMillis()
-        val unlockFilter = IntentFilter().apply {
-            addAction(Intent.ACTION_USER_PRESENT)
-            addAction(Intent.ACTION_SCREEN_ON)
-        }
-        ContextCompat.registerReceiver(
-            this,
-            object : BroadcastReceiver() {
-                override fun onReceive(ctx: Context?, intent: Intent?) {
-                    writes.launch {
-                        kotlinx.coroutines.delay(400)
-                        val locked = getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
-                        if (!locked) {
-                            ReminderScheduler.resumeDueChains(this@MateApp)
-                        }
-                    }
-                }
-            },
-            unlockFilter,
-            ContextCompat.RECEIVER_EXPORTED
-        )
+        triggerBus.start()
         writes.launch {
             store.exchanges().interruptOldRequests(WAITING, started)
             store.exchanges().recover()
             tasksStore.tasks().upcomingReminders(started).forEach { ReminderScheduler.schedule(this@MateApp, it) }
             tasksStore.tasks().upcomingChains(started).forEach { ReminderScheduler.scheduleChain(this@MateApp, it) }
+            autonomy.migrateLegacyFastCommunication()
+            autonomy.expireTimedOutApprovals(started)
             ReminderScheduler.resumeDueChains(this@MateApp)
+            orchestrator.resumePendingDagGraphs(this@MateApp)
+            memoryEngine.scheduleBackgroundConsolidation()
+            missions.refreshSuggestions(started)
         }
     }
     fun saveFinalResult(id: String, message: String, success: Boolean) {
@@ -68,6 +48,13 @@ class MateApp : Application() {
     internal val diagnostics by lazy { VoiceDiagnostics(this) }
     val preferences by lazy { AgentPreferences(this) }
     internal val auton by lazy { AutonMemoryManager(this) }
+    internal val memoryEngine by lazy { MemoryEngine(this) }
+    internal val autonomy by lazy { AutonomyManager(this) }
+    internal val triggerBus by lazy { ContextTriggerBus(this) }
+    internal val missions by lazy { MissionManager(this) }
+    internal val network by lazy { NetworkManager(this) }
+    internal val resources by lazy { ResourceGovernor(this) }
+    internal val v3Seams by lazy { dev.mate.sync.V3ExpansionBindings() }
     val orchestrator by lazy { ActionOrchestrator(this) }
     internal val reader by lazy { ContinuousScreenReader(this) }
     val speaker by lazy { MateSpeaker(this) }
@@ -80,7 +67,22 @@ class MateApp : Application() {
         }
     }
     val store by lazy { Room.databaseBuilder(this, MateStore::class.java, "mate.db").addMigrations(MateStore.MIGRATION_1_2).build() }
-    val tasksStore by lazy { Room.databaseBuilder(this, MateTasksStore::class.java, "mate_tasks.db").build() }
+    val tasksStore by lazy {
+        Room.databaseBuilder(this, MateTasksStore::class.java, "mate_tasks.db")
+            .addMigrations(
+                MateTasksStore.MIGRATION_1_2,
+                MateTasksStore.MIGRATION_2_3,
+                MateTasksStore.MIGRATION_3_4,
+                MateTasksStore.MIGRATION_4_5
+            )
+            .build()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        auton.onTrimMemory(level)
+        resources.enforceDiscipline(level)
+    }
 }
 
 class MateModel(app: Application) : AndroidViewModel(app) {

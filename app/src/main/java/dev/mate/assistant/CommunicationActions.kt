@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo as Node
 import dev.mate.commands.*
+import dev.mate.tools.RiskTier
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -53,24 +54,38 @@ internal class CommunicationActions(private val app: MateApp) {
         val window = root.windowId
         if (!matchesConversation(engine.nodes(root), resolvedName))
             return Reply("The WhatsApp conversation identity could not be verified.", false)
-        val fast = app.preferences.fastCommunication || scheduledApproved
-        val confirmed = reviewedMatch || CommunicationPolicy.requiresConfirmation(request.kind, fast)
+        val policyEval = app.autonomy.evaluateTool(
+            toolId = "comms.whatsapp",
+            riskTier = RiskTier.T2,
+            targetScope = "recipient:$resolvedName"
+        )
+        val trustAllowed = policyEval.canAutoExecute || scheduledApproved
+        val confirmed = reviewedMatch || !trustAllowed
         if (confirmed) {
             val summary = when {
                 app.preferences.privacyMode -> "Run the requested WhatsApp action for the verified recipient?"
                 request.kind == CommunicationKind.VoiceCall -> "Start a WhatsApp voice call to $resolvedName?"
                 else -> "Send to $resolvedName?\n\n${request.message}"
             }
-            if (!service.confirm(summary, whatsapp)) return Reply("Cancelled.", false)
+            if (!service.confirm(summary, whatsapp)) {
+                app.autonomy.recordAudit("comms.whatsapp", "Cancelled ${request.kind} to $resolvedName", "T2", "REJECTED", "Cancelled")
+                return Reply("Cancelled.", false)
+            }
         }
-        // A standing grant can be revoked while the action is preparing. Never silently upgrade.
-        if (!confirmed && !scheduledApproved && !app.preferences.fastCommunication) return Reply("Fast communication is off. Request the action again for review.", false)
         if (fromVoice && BroVoiceService.active == null) return Reply("The voice session ended before dispatch.", false)
         val fresh = engine.root(allowedPackages)
         if (fresh.windowId != window || !matchesConversation(engine.nodes(fresh), resolvedName))
             return Reply("The recipient changed. Communication stopped.", false)
-        return if (request.kind == CommunicationKind.Message) send(engine, window, resolvedRequest, confirmed || scheduledApproved, scheduledRunId)
-            else call(engine, window, resolvedRequest, confirmed || scheduledApproved)
+        val reply = if (request.kind == CommunicationKind.Message) send(engine, window, resolvedRequest, confirmed || trustAllowed, scheduledRunId)
+            else call(engine, window, resolvedRequest, confirmed || trustAllowed)
+        app.autonomy.recordAudit(
+            toolId = "comms.whatsapp",
+            actionSummary = "${request.kind} -> $resolvedName",
+            riskTier = "T2",
+            policyDecision = policyEval.decision.name,
+            outcomeStatus = if (reply.completed) "Completed" else "Failed"
+        )
+        return reply
     }
 
     private suspend fun dial(service: MateControls, value: String): Reply {
@@ -184,7 +199,7 @@ internal class CommunicationActions(private val app: MateApp) {
     }
 
     private fun reserve(request: AgentCommand.Communicate, reviewed: Boolean, executionId: String? = null): Boolean =
-        (reviewed || app.preferences.fastCommunication) && duplicateGuard.reserve(request, SystemClock.elapsedRealtime(), executionId)
+        reviewed && duplicateGuard.reserve(request, SystemClock.elapsedRealtime(), executionId)
 
     private fun sendControl(node: Node): Boolean = node.isVisibleToUser && node.isEnabled && node.isClickable &&
         !node.isEditable && (node.viewIdResourceName == "$whatsapp:id/send" ||
@@ -221,7 +236,7 @@ internal class CommunicationActions(private val app: MateApp) {
             }
             null
         } ?: return Reply("A draft was entered. A verified Send button was unavailable.", false)
-        if (!reviewed && !app.preferences.fastCommunication) return Reply("Fast communication was turned off. The message remains a draft.", false)
+        if (!reviewed) return Reply("Authorization expired. The message remains a draft.", false)
         val verified = conversation(engine, window, request)
         if (verified == null || editor(verified)?.let { composerValue(engine, verified, it) } != body)
             return Reply("The chat or draft changed. No Send was requested.", false)

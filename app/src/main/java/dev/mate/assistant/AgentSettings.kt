@@ -17,30 +17,33 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import dev.mate.commands.CommandRegistry
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     val app = context.applicationContext as MateApp
     val prefs = app.preferences
+    val dao = app.tasksStore.tasks()
     val voices by app.speaker.voices.collectAsState()
     val speaking by app.speaker.speaking.collectAsState()
     val stages by app.diagnostics.stages.collectAsState()
+    val trustRules by dao.observeTrustRules().collectAsState(emptyList())
+    val auditEvents by dao.observeAuditEvents().collectAsState(emptyList())
     val prefRevision by prefs.revision.collectAsState()
     val systemTts = prefs.ttsEngine == "system"
     val privacyOn = prefs.privacyMode
+    val scope = rememberCoroutineScope()
     var voice by remember(prefRevision) { mutableStateOf(prefs.voice) }
-    var consent by remember { mutableStateOf(false) }
-    var fast by remember(prefRevision) { mutableStateOf(prefs.fastCommunication) }
     var diagnostics by remember { mutableStateOf(app.diagnostics.enabled) }
     var notice by remember { mutableStateOf("") }
-    if (consent) AlertDialog(
-        onDismissRequest = { consent = false },
-        title = { Text("Enable fast communication?") },
-        text = { Text("Mate can press Send or start a WhatsApp voice call after an explicit command and exact recipient verification. A recognized voice command can trigger the action while the phone is unlocked. Turn this setting off to review each request.") },
-        confirmButton = { TextButton(onClick = { prefs.fastCommunication = true; fast = true; consent = false }) { Text("Enable") } },
-        dismissButton = { TextButton(onClick = { consent = false }) { Text("Cancel") } }
-    )
+    var ruleToolDraft by remember { mutableStateOf("comms.whatsapp") }
+    var ruleScopeDraft by remember { mutableStateOf("") }
+    var hostDraft by remember { mutableStateOf("") }
+    var llmUrlDraft by remember(prefRevision) { mutableStateOf(prefs.remoteLlmEndpoint) }
+    var llmModelDraft by remember(prefRevision) { mutableStateOf(prefs.remoteLlmModel) }
+    var mcpUrlDraft by remember { mutableStateOf("") }
+    var mcpStatus by remember { mutableStateOf("") }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TextButton(onClick = onClose) { Text("‹  Back to chat") }
         SettingsGroup("Voice & listening") {
@@ -87,16 +90,62 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
             if (voices.isEmpty()) Text("No matching installed voice is available.", style = MaterialTheme.typography.bodySmall)
             if (notice.isNotEmpty()) Text(notice, style = MaterialTheme.typography.bodySmall)
         }
-        SettingsGroup("Automation & security") {
-            PreferenceSwitch("Send Messages & Calls", fast, "Skip Mate’s extra review for exact, explicitly requested WhatsApp actions.") {
-                if (it) consent = true else { prefs.fastCommunication = false; fast = false }
-            }
+        SettingsGroup("Autonomy, Trust & Security") {
+            SettingSlider(
+                "Approval expiry timeout",
+                prefs.approvalTimeoutMinutes.toFloat(),
+                1f..60f,
+                11,
+                { "${it.toInt()} min" }
+            ) { prefs.approvalTimeoutMinutes = it.toInt() }
             SettingToggle("Privacy Mode", prefs.privacyMode, "Hide speech and screen previews and retain only task metadata for future history.") {
                 prefs.privacyMode = it
                 app.orchestrator.clearSensitiveState()
             }
             SettingToggle("Submit Google and Gemini questions", prefs.autoSubmit, "Turn off to review the prepared question and say Enter.") { prefs.autoSubmit = it }
             SettingToggle("Google browser fallback", prefs.browserFallback, "Use your browser if the Google app is unavailable.") { prefs.browserFallback = it }
+            Text("Scoped Trust Rules (T2)", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = ruleScopeDraft,
+                    onValueChange = { ruleScopeDraft = it.take(60) },
+                    label = { Text("Recipient or *") },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true
+                )
+                Button(onClick = {
+                    val scopeArg = ruleScopeDraft.trim().let { if (it.isBlank() || it == "*") "*" else "recipient:$it" }
+                    ruleScopeDraft = ""
+                    scope.launch { app.autonomy.grantTrustRule(ruleToolDraft, scopeArg) }
+                }) { Text("Allow T2") }
+            }
+            if (trustRules.isEmpty()) {
+                Text("No T2 trust rules granted. External messages & calls require approval.", style = MaterialTheme.typography.bodySmall)
+            } else {
+                trustRules.forEach { rule ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("${rule.toolId} · ${rule.scopePattern}", style = MaterialTheme.typography.bodySmall)
+                            Text("Tier ${rule.maxRiskTier} · ${if (rule.enabled) "Active" else "Paused"}", style = MaterialTheme.typography.labelSmall)
+                        }
+                        Switch(checked = rule.enabled, onCheckedChange = { on ->
+                            scope.launch { dao.setTrustRuleEnabled(rule.id, on, System.currentTimeMillis()) }
+                        })
+                        TextButton(onClick = { scope.launch { dao.deleteTrustRule(rule.id) } }) { Text("Revoke") }
+                    }
+                }
+            }
+            if (auditEvents.isNotEmpty()) {
+                Text("Recent Audit Ledger (${auditEvents.size})", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                auditEvents.take(5).forEach { ev ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("${ev.riskTier} · ${ev.actionSummary} (${ev.outcomeStatus})", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        if (!ev.undone && ev.undoPayloadJson.isNotBlank()) {
+                            TextButton(onClick = { scope.launch { app.autonomy.undoAuditEvent(ev.id) } }) { Text("Undo") }
+                        }
+                    }
+                }
+            }
         }
         SettingsGroup("Accessibility & display") {
             SettingToggle("Fuzzy control-name matching", prefs.fuzzyEnabled) { prefs.fuzzyEnabled = it }
@@ -124,9 +173,54 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
             }
             TextButton(enabled = MateControls.active != null, onClick = { MateControls.active?.disableSelf() }) { Text("Disable screen controls") }
         }
+        SettingsGroup("Zero-Trust Network & Connectors") {
+            Choice(
+                "Network Mode",
+                prefs.networkMode,
+                listOf(
+                    "OFFLINE_ONLY" to "Offline Only (Default)",
+                    "LOCAL_LAN_ONLY" to "Local LAN Only (Private IP / localhost)",
+                    "ALLOWLISTED_CONNECTORS" to "Allowlisted Connectors"
+                ),
+                enabled = !privacyOn
+            ) { prefs.networkMode = it }
+            if (privacyOn) {
+                Text("Privacy Mode unconditionally blocks all outbound network requests.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(hostDraft, { hostDraft = it.take(120) }, label = { Text("Allowlist host") }, modifier = Modifier.weight(1f), singleLine = true)
+                Button(enabled = hostDraft.isNotBlank(), onClick = {
+                    app.network.addAllowlistedHost(hostDraft)
+                    hostDraft = ""
+                }) { Text("Add") }
+            }
+            val hosts = remember(prefRevision) { app.network.allowlistedHosts().toList() }
+            hosts.forEach { h ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(h, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { app.network.removeAllowlistedHost(h) }) { Text("Remove") }
+                }
+            }
+            OutlinedTextField(llmUrlDraft, { llmUrlDraft = it.take(200); prefs.remoteLlmEndpoint = it.trim() }, label = { Text("LAN / OpenAI-compat LLM URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            OutlinedTextField(llmModelDraft, { llmModelDraft = it.take(80); prefs.remoteLlmModel = it.trim() }, label = { Text("Remote model name") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(mcpUrlDraft, { mcpUrlDraft = it.take(200) }, label = { Text("MCP server URL") }, modifier = Modifier.weight(1f), singleLine = true)
+                Button(enabled = mcpUrlDraft.isNotBlank() && !privacyOn, onClick = {
+                    val url = mcpUrlDraft.trim()
+                    scope.launch {
+                        val res = app.network.connectors.connectMcpServer("custom", url)
+                        mcpStatus = res.fold(
+                            onSuccess = { "Connected MCP (${it.size} tools)" },
+                            onFailure = { it.message ?: "MCP connection failed" }
+                        )
+                    }
+                }) { Text("Connect") }
+            }
+            if (mcpStatus.isNotBlank()) Text(mcpStatus, style = MaterialTheme.typography.bodySmall)
+        }
         SettingsGroup("General") {
             OutlinedButton(onClick = onFeatures, modifier = Modifier.fillMaxWidth()) { Text("Features") }
-            Text("Mate 0.9.6 · Android assistant", style = MaterialTheme.typography.bodyMedium)
+            Text("Mate 2.0.0 · Dot-class Android assistant", style = MaterialTheme.typography.bodyMedium)
             if ((app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                 SettingToggle("Voice diagnostics", diagnostics, "Shows timing and stage names for this process.") { diagnostics = it; app.diagnostics.enabled = it }
                 if (diagnostics && !prefs.privacyMode) stages.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }

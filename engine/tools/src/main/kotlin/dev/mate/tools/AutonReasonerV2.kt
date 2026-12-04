@@ -1,0 +1,351 @@
+package dev.mate.tools
+
+import dev.mate.commands.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+data class AutonV2Plan(
+    val command: AgentCommand,
+    val resolvedInput: String,
+    val thought: AutonThought,
+    val tier: Int, // 1 = Reflex Fast-Path, 2 = ReAct Deliberative Loop
+    val preferredToolId: String? = null,
+    val preferredCapability: String? = null
+)
+
+data class AutonV2Outcome(
+    val output: String,
+    val success: Boolean,
+    val dispatched: Boolean = false,
+    val awaitingInput: Boolean = false,
+    val needsUnlock: Boolean = false,
+    val tierUsed: Int,
+    val modelUsed: String,
+    val trace: List<ReActTraceStep> = emptyList()
+)
+
+/**
+ * Auton 2.0 Hybrid Reasoning Engine.
+ * Tier 1: Deterministic Reflex Fast-Path (<100ms) for unambiguous commands, aliases, math,
+ *         device controls, and learned PHRASE_FIX mappings.
+ * Tier 2: Deliberative ReAct Loop for ambiguous, multi-part, indirect, or open-ended inputs.
+ */
+class AutonReasonerV2(
+    private val registry: ToolRegistry,
+    private val llmEngine: LocalLlmEngine,
+    private val reactEngine: AutonReActEngine = AutonReActEngine(registry, llmEngine)
+) {
+    companion object {
+        const val MODEL_NAME = "Auton 2.0"
+    }
+
+    private val _executionState = MutableStateFlow<AutonExecutionState>(AutonExecutionState.Idle)
+    val executionState: StateFlow<AutonExecutionState> = _executionState.asStateFlow()
+
+    fun resetToIdle() {
+        _executionState.value = AutonExecutionState.Idle
+    }
+
+    fun plan(
+        raw: String,
+        currentPkg: String,
+        memory: SessionMemory,
+        lessons: List<AutonLesson>,
+        fuzzy: Boolean,
+        threshold: Double,
+        margin: Double,
+        nowMs: Long = System.currentTimeMillis()
+    ): AutonV2Plan {
+        val base = AutonReasoner.plan(
+            raw = raw,
+            currentPkg = currentPkg,
+            memory = memory,
+            lessons = lessons,
+            fuzzy = fuzzy,
+            threshold = threshold,
+            margin = margin,
+            nowMs = nowMs
+        )
+
+        val shouldUseReAct = base.command is AgentCommand.Unknown || base.command is AgentCommand.CloudQuery
+        val tier = if (shouldUseReAct) 2 else 1
+        val (toolId, capability) = mapCommandToTarget(base.command)
+
+        val thought = base.thought.copy(
+            model = if (tier == 1) "$MODEL_NAME · Reflex" else "$MODEL_NAME · ReAct",
+            strategy = if (tier == 1) base.thought.strategy else "REACT_DELIBERATIVE"
+        )
+        return AutonV2Plan(
+            command = base.command,
+            resolvedInput = base.resolvedInput,
+            thought = thought,
+            tier = tier,
+            preferredToolId = toolId,
+            preferredCapability = capability
+        )
+    }
+
+    suspend fun executePlan(
+        plan: AutonV2Plan,
+        ctx: ToolExecutionContext,
+        snapshotProvider: suspend () -> DeviceStateSnapshot
+    ): AutonV2Outcome {
+        if (plan.tier == 1) {
+            _executionState.value = AutonExecutionState.ReflexRouting(plan.thought.intentSummary)
+
+            // Prefer capability-first routing when command declares a multi-layer capability
+            val capability = plan.preferredCapability
+            if (capability != null) {
+                val rawParams = paramsForCommand(plan.command, plan.resolvedInput)
+                val (selectedTool, res) = registry.executeCapability(
+                    capability = capability,
+                    rawParams = rawParams,
+                    ctx = ctx,
+                    allowUiFallback = true
+                )
+                updateTerminalState(res)
+                return AutonV2Outcome(
+                    output = res.output,
+                    success = res.success,
+                    dispatched = res.dispatched,
+                    awaitingInput = res.awaitingInput,
+                    needsUnlock = res.needsUnlock,
+                    tierUsed = 1,
+                    modelUsed = "$MODEL_NAME · Reflex",
+                    trace = listOf(
+                        ReActTraceStep(
+                            stepIndex = 1,
+                            thought = plan.thought.summaryText(),
+                            toolId = selectedTool?.id,
+                            params = rawParams,
+                            observation = res.output,
+                            isFinal = true
+                        )
+                    )
+                )
+            }
+
+            val toolId = plan.preferredToolId
+            val tool = toolId?.let(registry::get)
+            if (tool != null) {
+                _executionState.value = AutonExecutionState.ExecutingTool(tool.name, tool.executionLayer)
+                val rawParams = paramsForCommand(plan.command, plan.resolvedInput)
+                val validated = tool.parameterSchema.validate(rawParams)
+                val res = if (validated.isFailure) {
+                    ToolResult(
+                        success = false,
+                        output = validated.exceptionOrNull()?.message ?: "Invalid tool parameters.",
+                        errorCode = "INVALID_PARAMS"
+                    )
+                } else if (tool.requiresForeground && ctx.isDeviceLocked) {
+                    ToolResult(
+                        success = false,
+                        output = "Unlock your phone before running ${tool.name}.",
+                        needsUnlock = true,
+                        errorCode = "DEVICE_LOCKED"
+                    )
+                } else {
+                    tool.execute(validated.getOrThrow(), ctx)
+                }
+                updateTerminalState(res)
+                return AutonV2Outcome(
+                    output = res.output,
+                    success = res.success,
+                    dispatched = res.dispatched,
+                    awaitingInput = res.awaitingInput,
+                    needsUnlock = res.needsUnlock,
+                    tierUsed = 1,
+                    modelUsed = "$MODEL_NAME · Reflex",
+                    trace = listOf(
+                        ReActTraceStep(
+                            stepIndex = 1,
+                            thought = plan.thought.summaryText(),
+                            toolId = tool.id,
+                            params = rawParams,
+                            observation = res.output,
+                            isFinal = true
+                        )
+                    )
+                )
+            }
+        }
+
+        // Tier 2: Deliberative ReAct Loop
+        val snapshot = snapshotProvider()
+        val outcome = reactEngine.run(plan.resolvedInput, snapshot, ctx, _executionState)
+        return AutonV2Outcome(
+            output = outcome.finalResponse,
+            success = outcome.success,
+            awaitingInput = outcome.awaitingInput,
+            needsUnlock = outcome.needsUnlock,
+            tierUsed = 2,
+            modelUsed = outcome.usedModel,
+            trace = outcome.steps
+        )
+    }
+
+    private fun updateTerminalState(res: ToolResult) {
+        _executionState.value = when {
+            res.needsUnlock -> AutonExecutionState.WaitingUnlock(res.output)
+            res.success || res.awaitingInput || res.dispatched -> AutonExecutionState.Completed(res.output)
+            else -> AutonExecutionState.Failed(res.output)
+        }
+    }
+
+    fun mapCommandToTarget(command: AgentCommand): Pair<String?, String?> = when (command) {
+        is AgentCommand.Facts -> "facts.device_info" to null
+        is AgentCommand.Calculate -> "calc.offline" to null
+        is AgentCommand.DeviceControl -> when (command.kind) {
+            "flashlight_on", "flashlight_off", "flashlight_toggle" -> "device.flashlight" to null
+            "media_play", "media_pause", "media_next", "media_prev" -> "device.media" to null
+            "volume_up", "volume_down", "volume_mute" -> "device.volume" to null
+            "set_timer", "set_alarm" -> "device.clock" to null
+            else -> "device.flashlight" to null
+        }
+        is AgentCommand.Reminder -> "tasks.reminder" to null
+        is AgentCommand.Note -> "tasks.note" to null
+        is AgentCommand.Routine -> "tasks.routine" to null
+        is AgentCommand.ScheduledChain, is AgentCommand.ScheduledBatch -> "tasks.schedule_chain" to null
+        is AgentCommand.Ban -> "guard.ban" to null
+        is AgentCommand.Notifications -> if (command.action.equals("reply", true)) null to "reply_message"
+        else "comms.notifications" to null
+        is AgentCommand.Communicate -> when (command.kind) {
+            CommunicationKind.Dial -> "comms.dial" to null
+            CommunicationKind.Message -> if (command.app == null) null to "send_message" else "comms.whatsapp" to null
+            CommunicationKind.OpenContact, CommunicationKind.VoiceCall -> "comms.whatsapp" to null
+        }
+        is AgentCommand.Open, is AgentCommand.Close -> "app.launch" to null
+        is AgentCommand.Alias -> "app.alias" to null
+        is AgentCommand.Select -> "ui.select" to null
+        is AgentCommand.ElementAction -> "ui.element_action" to null
+        is AgentCommand.Explore -> "ui.explore" to null
+        is AgentCommand.Type -> "ui.type" to null
+        is AgentCommand.AppSearch -> "ui.search_in_app" to null
+        AgentCommand.Submit, AgentCommand.Back, AgentCommand.Home,
+        is AgentCommand.Scroll, is AgentCommand.Swipe -> "ui.navigate" to null
+        AgentCommand.Read, AgentCommand.ReadMore, AgentCommand.Repeat,
+        is AgentCommand.ReadFrom, is AgentCommand.ReadChoice -> "ui.read" to null
+        is AgentCommand.Goal -> "ui.goal" to null
+        is AgentCommand.Search, is AgentCommand.Gemini -> "query.external" to null
+        is AgentCommand.Utility -> "assistant.utility" to null
+        is AgentCommand.Clarify -> "assistant.clarify" to null
+        else -> null to null
+    }
+
+    fun paramsForCommand(command: AgentCommand, resolvedInput: String): Map<String, Any?> {
+        val base = mutableMapOf<String, Any?>("command" to command, "raw" to resolvedInput)
+        when (command) {
+            is AgentCommand.Facts -> base["fact"] = command.command.name.lowercase()
+            is AgentCommand.Calculate -> base["expression"] = command.expression
+            is AgentCommand.DeviceControl -> {
+                base["action"] = when (command.kind) {
+                    "flashlight_on" -> "on"
+                    "flashlight_off" -> "off"
+                    "flashlight_toggle" -> "toggle"
+                    "media_play" -> "play"
+                    "media_pause" -> "pause"
+                    "media_next" -> "next"
+                    "media_prev" -> "prev"
+                    "volume_up" -> "up"
+                    "volume_down" -> "down"
+                    "volume_mute" -> "mute"
+                    else -> command.kind
+                }
+                command.argument?.let { base["argument"] = it }
+            }
+            is AgentCommand.Reminder -> {
+                base["action"] = command.action
+                command.text?.let { base["text"] = it }
+                command.timeSpec?.let { base["timeSpec"] = it }
+            }
+            is AgentCommand.Note -> {
+                base["action"] = command.action
+                command.content?.let { base["content"] = it }
+                command.query?.let { base["query"] = it }
+            }
+            is AgentCommand.Ban -> {
+                base["action"] = command.action
+                base["kind"] = command.kind
+                base["target"] = command.target
+            }
+            is AgentCommand.Communicate -> {
+                base["recipient"] = command.recipient
+                command.message?.let { base["message"] = it }
+                command.app?.let { base["app"] = it }
+                base["kind"] = command.kind.name
+            }
+            is AgentCommand.Notifications -> {
+                base["action"] = command.action
+                command.target?.let { base["recipient"] = it }
+                command.replyText?.let { base["message"] = it }
+            }
+            is AgentCommand.Open -> {
+                base["action"] = "open"
+                base["name"] = command.name
+            }
+            is AgentCommand.Close -> {
+                base["action"] = "close"
+                base["name"] = command.name
+            }
+            is AgentCommand.Explore -> base["mode"] = command.mode
+            is AgentCommand.Select -> command.label?.let { base["label"] = it }
+            is AgentCommand.ElementAction -> {
+                base["verb"] = command.verb
+                base["label"] = command.label
+            }
+            is AgentCommand.Type -> {
+                command.text?.let { base["text"] = it }
+                base["replace"] = command.replace
+                command.field?.let { base["field"] = it }
+            }
+            is AgentCommand.AppSearch -> base["query"] = command.query
+            is AgentCommand.Swipe -> {
+                base["navKind"] = "swipe"
+                base["direction"] = command.direction
+            }
+            is AgentCommand.Scroll -> {
+                base["navKind"] = "scroll"
+                base["direction"] = command.direction
+                base["small"] = command.small
+            }
+            AgentCommand.Submit -> base["navKind"] = "submit"
+            AgentCommand.Back -> base["navKind"] = "back"
+            AgentCommand.Home -> base["navKind"] = "home"
+            is AgentCommand.Search -> {
+                base["queryKind"] = "search"
+                command.query?.let { base["query"] = it }
+            }
+            is AgentCommand.Gemini -> {
+                base["queryKind"] = "gemini"
+                command.query?.let { base["query"] = it }
+            }
+            is AgentCommand.ReadFrom -> {
+                base["readKind"] = "from"
+                base["target"] = command.target
+            }
+            is AgentCommand.ReadChoice -> {
+                base["readKind"] = "choice"
+                base["number"] = command.number
+            }
+            AgentCommand.Read -> base["readKind"] = "read"
+            AgentCommand.ReadMore -> base["readKind"] = "more"
+            AgentCommand.Repeat -> base["readKind"] = "repeat"
+            is AgentCommand.Goal -> {
+                base["objective"] = command.objective
+                command.targetLabel?.let { base["targetLabel"] = it }
+                command.scrollDirection?.let { base["scrollDirection"] = it }
+                base["maxSteps"] = command.maxSteps
+            }
+            is AgentCommand.Alias -> {
+                base["action"] = command.action
+                base["alias"] = command.alias
+                command.target?.let { base["target"] = it }
+            }
+            is AgentCommand.Utility -> base["name"] = command.name
+            is AgentCommand.Clarify -> base["question"] = command.question
+            else -> {}
+        }
+        return base
+    }
+}

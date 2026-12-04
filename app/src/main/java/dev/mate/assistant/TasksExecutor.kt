@@ -2,6 +2,9 @@ package dev.mate.assistant
 
 import android.content.Context
 import dev.mate.commands.*
+import dev.mate.dag.DagBuilder
+import dev.mate.dag.DagValidator
+import dev.mate.tools.JsonCodec
 import java.time.ZoneId
 
 /** Executes local Reminders, Notes, and Routines against MateTasksStore. */
@@ -16,8 +19,8 @@ internal class TasksExecutor(private val app: MateApp) {
             return Reply("Specify a valid time like ‘at 3:00 pm’ or ‘in 15 minutes’.", false)
         }
         val steps = command.stepsRaw.map(String::trim).filter(String::isNotBlank)
-        if (steps.isEmpty() || steps.size > 10) {
-            return Reply("A scheduled chain needs 1 to 10 supported commands.", false)
+        if (steps.isEmpty() || steps.size > DagValidator.MAX_NODES) {
+            return Reply("A scheduled workflow needs 1 to ${DagValidator.MAX_NODES} supported commands.", false)
         }
         var explicitApp: String? = null
         val parsed = AgentParser.parseChainSteps(steps).map { step ->
@@ -58,6 +61,14 @@ internal class TasksExecutor(private val app: MateApp) {
             createdAt = requestedAt
         )
         val id = dao.insertChain(entity)
+        val dag = DagBuilder.fromCommands(
+            graphId = "chain-$id",
+            title = title,
+            commands = parsed,
+            reasonerV2 = app.auton.reasonerV2,
+            registry = app.auton.toolRegistry
+        )
+        RoomDagStoreAdapter(app).saveGraphWithChain(dag, scheduledChainId = id)
         ReminderScheduler.scheduleChain(app, entity.copy(id = id))
         val whenLabel = ReminderScheduler.formatTrigger(triggerAt, zone)
         val timing = if (ReminderScheduler.exactAlarmsAllowed(app)) "" else " Android may delay it without exact-alarm access."
@@ -99,9 +110,25 @@ internal class TasksExecutor(private val app: MateApp) {
                 ReminderScheduler.cancel(app, match.id)
                 if (command.action == "complete") {
                     dao.setReminderCompleted(match.id, true)
+                    dao.completeCommitmentsBySource("reminder:${match.id}", System.currentTimeMillis())
                     Reply("Marked reminder “${match.title}” as done.")
                 } else {
                     dao.deleteReminder(match.id)
+                    app.autonomy.recordAudit(
+                        toolId = "tasks.reminder",
+                        actionSummary = "Deleted reminder “${match.title}”",
+                        riskTier = "T1",
+                        policyDecision = "AUTO_ALLOW",
+                        outcomeStatus = "Completed",
+                        undoPayloadJson = JsonCodec.encode(
+                            mapOf(
+                                "undoKind" to "reminder_delete",
+                                "title" to match.title,
+                                "triggerAtMs" to match.triggerAtMs,
+                                "timeZone" to match.timeZone
+                            )
+                        )
+                    )
                     Reply("Deleted reminder “${match.title}”.")
                 }
             }
@@ -112,6 +139,15 @@ internal class TasksExecutor(private val app: MateApp) {
                 val triggerAt = ReminderScheduler.parseTimeSpec(command.timeSpec, System.currentTimeMillis(), zone)
                 val entity = ReminderEntity(title = title, triggerAtMs = triggerAt, timeZone = zone.id)
                 val id = dao.insertReminder(entity)
+                app.autonomy.recordAudit(
+                    toolId = "tasks.reminder",
+                    actionSummary = "Created reminder “$title”",
+                    riskTier = "T1",
+                    policyDecision = "AUTO_ALLOW",
+                    outcomeStatus = "Completed",
+                    undoPayloadJson = JsonCodec.encode(mapOf("undoKind" to "reminder_create", "reminderId" to id))
+                )
+                app.memoryEngine.trackCommitment(title = title, dueAtMs = triggerAt, sourceRef = "reminder:$id")
                 if (triggerAt > 0L) {
                     ReminderScheduler.schedule(app, entity.copy(id = id))
                     Reply("Reminder saved for ${ReminderScheduler.formatTrigger(triggerAt, zone)}: $title.")
@@ -131,7 +167,7 @@ internal class TasksExecutor(private val app: MateApp) {
             }
             "search" -> {
                 val q = command.query?.trim().orEmpty()
-                val hits = dao.allNotes().filter { it.content.contains(q, ignoreCase = true) }
+                val hits = app.memoryEngine.searchNotesSemantic(q, limit = 5)
                 if (hits.isEmpty()) Reply("No notes matched “$q”.", false)
                 else Reply(hits.take(5).joinToString(". ") { it.content } + ".")
             }
@@ -143,12 +179,31 @@ internal class TasksExecutor(private val app: MateApp) {
                 val match = matches.singleOrNull()
                     ?: return Reply(if (matches.isEmpty()) "No note matched “$q”." else "Multiple notes matched “$q”. Be more specific.", false)
                 dao.deleteNote(match.id)
+                app.memoryEngine.removeNoteMemory(match.content)
+                app.autonomy.recordAudit(
+                    toolId = "tasks.note",
+                    actionSummary = "Deleted note",
+                    riskTier = "T1",
+                    policyDecision = "AUTO_ALLOW",
+                    outcomeStatus = "Completed",
+                    undoPayloadJson = JsonCodec.encode(mapOf("undoKind" to "note_delete", "content" to match.content))
+                )
                 Reply("Deleted note: ${match.content.take(60)}.")
             }
             else -> {
                 val body = command.content?.trim().orEmpty()
                 if (body.isBlank()) return Reply("Say what to save in the note.", false)
-                dao.insertNote(NoteEntity(content = body.take(500)))
+                val clipped = body.take(500)
+                val noteId = dao.insertNote(NoteEntity(content = clipped))
+                app.memoryEngine.remember(type = "NOTE", content = clipped, importanceScore = 0.8f)
+                app.autonomy.recordAudit(
+                    toolId = "tasks.note",
+                    actionSummary = "Saved note",
+                    riskTier = "T1",
+                    policyDecision = "AUTO_ALLOW",
+                    outcomeStatus = "Completed",
+                    undoPayloadJson = JsonCodec.encode(mapOf("undoKind" to "note_create", "noteId" to noteId, "content" to clipped))
+                )
                 Reply("Saved note.")
             }
         }

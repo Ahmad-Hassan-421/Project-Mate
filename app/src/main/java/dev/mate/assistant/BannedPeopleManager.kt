@@ -18,6 +18,7 @@ import android.telephony.SmsManager
 import dev.mate.commands.AgentCommand
 import dev.mate.commands.CommunicationPolicy
 import dev.mate.commands.Reply
+import dev.mate.tools.JsonCodec
 import kotlinx.coroutines.*
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -147,10 +148,41 @@ internal class BannedPeopleManager(private val app: MateApp) {
             normalizedKey = norm
         )
         val id = dao.insertBannedPerson(entity)
+        app.autonomy.recordAudit(
+            toolId = "guard.ban",
+            actionSummary = "Banned $resolvedName ($upperKind)",
+            riskTier = "T2",
+            policyDecision = "AUTO_ALLOW",
+            outcomeStatus = "Completed",
+            undoPayloadJson = JsonCodec.encode(
+                mapOf("undoKind" to "ban_add", "banId" to id, "displayName" to resolvedName)
+            )
+        )
         return Result.success(entity.copy(id = id))
     }
 
-    suspend fun removePerson(id: Long) = dao.deleteBannedPerson(id)
+    suspend fun removePerson(id: Long) {
+        val existing = dao.allBannedPeople().firstOrNull { it.id == id }
+        dao.deleteBannedPerson(id)
+        if (existing != null) {
+            app.autonomy.recordAudit(
+                toolId = "guard.ban",
+                actionSummary = "Unbanned ${existing.displayName} (${existing.kind})",
+                riskTier = "T2",
+                policyDecision = "AUTO_ALLOW",
+                outcomeStatus = "Completed",
+                undoPayloadJson = JsonCodec.encode(
+                    mapOf(
+                        "undoKind" to "ban_remove",
+                        "kind" to existing.kind,
+                        "displayName" to existing.displayName,
+                        "identifier" to existing.identifier,
+                        "normalizedKey" to existing.normalizedKey
+                    )
+                )
+            )
+        }
+    }
 
     suspend fun handleCommand(command: AgentCommand.Ban): Reply {
         return when (command.action) {
@@ -213,7 +245,7 @@ internal class BannedPeopleManager(private val app: MateApp) {
                     idx.map(scoped::get)
                 }
                 if (matches.isEmpty()) return Reply("No matching banned entry found for “$rawTarget”.", false)
-                matches.forEach { dao.deleteBannedPerson(it.id) }
+                matches.forEach { removePerson(it.id) }
                 val label = matches.first().displayName
                 Reply("Removed $label from Banned (${matches.joinToString(" & ") { it.kind.lowercase().replaceFirstChar { c -> c.uppercase() } }}).")
             }
