@@ -1,0 +1,15 @@
+instruction	expected
+Open WhatsApp	Open:WhatsApp
+Message Mama helo	Communicate:Message:Mama:helo:
+Open WhatsApp and message Mama helo	Compound:Open:WhatsApp|Communicate:Message:Mama:helo:
+Search for Mama in WhatsApp	Compound:Open:WhatsApp|AppSearch:Mama
+Open WhatsApp and send Mama helo in 1 minute	ScheduledChain:60000:Open:WhatsApp|Communicate:Message:Mama:helo:
+Send Mama helo in 1 minute	ScheduledChain:60000:Communicate:Message:Mama:helo:
+Send Mama helo with 1 min time	ScheduledChain:60000:Communicate:Message:Mama:helo:
+Send Mama helo after one minute	ScheduledChain:60000:Communicate:Message:Mama:helo:
+Send Mama helo a minute from now	ScheduledChain:60000:Communicate:Message:Mama:helo:
+Send Mama "see you in 1 minute"	Communicate:Message:Mama:see you in 1 minute:
+Send Mama see you in 1 minute	Clarify
+Send Mama	Clarify
+Message Mama saying Wait and open Settings.  Thanks!	Communicate:Message:Mama:Wait and open Settings.  Thanks!:
+On WhatsApp, message Mama helo	Communicate:Message:Mama:helo:WhatsApp

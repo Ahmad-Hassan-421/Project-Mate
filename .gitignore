@@ -1,0 +1,42 @@
+# Compiled binaries, APKs & build outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.hprof
+build/
+**/build/
+.gradle/
+captures/
+
+# Logs, archives & scratch artifacts
+*.log
+*.tar
+*.tar.gz
+*.tar.bz2
+*.zip
+prompt06-source-baseline.tar.gz
+
+# Downloaded packages & heavy offline voice / ML model binaries
+# (Kept on local disk for Android builds; see BUILD_AND_RUN.md for expected paths)
+downloads/
+*.onnx
+*.gguf
+*.bin
+*.mdl
+*.fst
+*.tflite
+*.so
+app/src/main/assets/vits-piper-*/
+app/src/main/assets/wake-model/
+app/src/main/assets/espeak-ng-data/
+app/src/main/jniLibs/
+
+# Local machine, IDE & signing files
+local.properties
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.keystore
+*.jks

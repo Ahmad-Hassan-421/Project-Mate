@@ -1,0 +1,56 @@
+instruction	expected
+Hey Mate	Facts:HELLO
+Stop listening	Facts:SLEEP
+Pause	Utility:pause
+Be quiet	StopReading
+What did I say?	Utility:heard
+Why didn’t that work?	Utility:why
+Launch Calculator	Open:Calculator
+Go home	Home
+Scroll down slightly	Scroll:down:true
+Where am I in the app?	Utility:where
+Please show names	Explore:names
+Mate, hide names	Explore:hide names
+Could you refresh names?	Explore:names
+Hide numbered buttons	Explore:hide
+Press Home	Select:Home
+Collapse details	ElementAction:collapse:details
+Read all buttons	Explore:all
+Replace seven in Locker Number	Type:seven:true:Locker Number
+Submit	Submit
+Look up autumn equinox	Search:autumn equinox
+Search this app for Sparrow	AppSearch:Sparrow
+Continue reading	ReadMore
+Please save reading position	Utility:bookmark
+Bro, resume reading	Utility:resume
+Open contact MateFixture	Communicate:OpenContact:MateFixture::
+Send Indigo "pls dont spellcheck!  ok?"	Communicate:Message:Indigo:pls dont spellcheck!  ok?:
+Call 5550199	Communicate:Dial:5550199::
+Please tell me what you'll do	Utility:preview
+Undo it	Utility:undo
+What is my battery level?	Facts:BATTERY
+Convert 8 km to miles	Calculate:Convert 8 km to miles
+Remind me in two minutes to stir the soup	Reminder:add:stir the soup:in two minutes
+Remember that the practice code is blue	Note:add:the practice code is blue:
+Execute routine evening	Routine:run:evening:
+Quieter	DeviceControl:volume_down:
+Reply to Fixture Banner with all good!	Notifications:reply:Fixture Banner:all good
+Send Rowan "ok—brb." after three minutes	ScheduledChain:180000:Communicate:Message:Rowan:ok—brb.:
+List banned people	Ban:list:all:
+Scroll up until you see Library	Goal:Library:up
+Nickname Calculator to maths	Alias:app:maths:Calculator
+Launch WhatsApp	Open:WhatsApp
+Send Noreen yo!!	Communicate:Message:Noreen:yo!!:
+On Signal, message Idris check the time	Communicate:Message:Idris:check the time:Signal
+Search for Jules in WhatsApp	Compound:Open:WhatsApp|AppSearch:Jules
+Send Rowan ok after 35 seconds	ScheduledChain:35000:Communicate:Message:Rowan:ok:
+Send Pilar No! with 8 min time	ScheduledChain:480000:Communicate:Message:Pilar:No!:
+Send Malik "please close the door in 5 minutes"	Communicate:Message:Malik:please close the door in 5 minutes:
+Open WhatsApp and message Anvi saying I will be there in 10 minutes	Compound:Open:WhatsApp|Communicate:Message:Anvi:I will be there in 10 minutes:
+In two minutes, on WhatsApp, send Zara saying the bus is here.	ScheduledChain:120000:Communicate:Message:Zara:the bus is here.:WhatsApp
+Send Cora I'll be there in 4 minutes	Clarify
+Send Kellan yo in forty minutes	Clarify
+Message her ok	Clarify
+Send Jasper "unfinished	Clarify
+Open WhatsApp and send Noemi	Clarify
+Open WhatsApp and message Neel "and search for Y"	Compound:Open:WhatsApp|Communicate:Message:Neel:and search for Y:

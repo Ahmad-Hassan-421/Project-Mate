@@ -1,0 +1,206 @@
+package dev.mate.assistant
+
+import android.content.Context
+import dev.mate.commands.*
+import java.time.ZoneId
+
+/** Executes local Reminders, Notes, and Routines against MateTasksStore. */
+internal class TasksExecutor(private val app: MateApp) {
+    private val dao get() = app.tasksStore.tasks()
+
+    suspend fun handleScheduledChain(command: AgentCommand.ScheduledChain, conversationApp: String? = null,
+        requestedAt: Long = System.currentTimeMillis()): Reply {
+        val zone = ZoneId.systemDefault()
+        val triggerAt = ReminderScheduler.parseTimeSpec(command.timeSpec, requestedAt, zone)
+        if (triggerAt <= 0L) {
+            return Reply("Specify a valid time like ‘at 3:00 pm’ or ‘in 15 minutes’.", false)
+        }
+        val steps = command.stepsRaw.map(String::trim).filter(String::isNotBlank)
+        if (steps.isEmpty() || steps.size > 10) {
+            return Reply("A scheduled chain needs 1 to 10 supported commands.", false)
+        }
+        var explicitApp: String? = null
+        val parsed = AgentParser.parseChainSteps(steps).map { step ->
+            if (!ScheduledPayload.isSupported(step)) return Reply("That step needs interaction or is unsupported in a scheduled task.", false)
+            if (step is AgentCommand.Open) explicitApp = step.name
+            if (step is AgentCommand.Communicate) {
+                val name = step.app ?: explicitApp ?: CommunicationPolicy.appPackage(conversationApp)
+                    ?: app.preferences.defaultMessagingApp.ifBlank { return Reply("Which app should I use? Say ‘Open WhatsApp and send…’ to schedule it.", false) }
+                val pkg = CommunicationPolicy.appPackage(name)
+                    ?: return Reply("Scheduled messaging supports WhatsApp. Name it explicitly to continue.", false)
+                if (!CommunicationPolicy.validRequest(step)) return Reply("Specify one recipient and the exact message.", false)
+                val labels = ContactPickerRepository.suggestedNames(app, step.recipient)
+                val resolved = when {
+                    labels.isEmpty() -> step.recipient
+                    labels.size == 1 && CommunicationPolicy.exactRecipients(step.recipient, labels).size == 1 -> labels.single()
+                    labels.distinctBy(CommunicationPolicy::recipientKey).size != labels.size ->
+                        return Reply("Several contacts share that name. Use a distinct contact name in WhatsApp.", false)
+                    else -> MateControls.active?.chooseWhatsAppRecipient(step.recipient, labels.take(6))
+                        ?: return Reply("Choose the exact WhatsApp recipient before scheduling. No task was created.", false)
+                }
+                step.copy(app = pkg, recipient = resolved)
+            } else step
+        }
+        val title = parsed.joinToString(" → ") { step ->
+            when (step) {
+                is AgentCommand.Open -> "Open ${step.name}"
+                is AgentCommand.Communicate -> "${step.kind.name} ${step.recipient} via WhatsApp"
+                is AgentCommand.Ban -> "${if (step.action == "remove") "Unban" else "Ban"} ${step.target}"
+                else -> step.javaClass.simpleName
+            }
+        }.take(100)
+        val entity = ScheduledChainEntity(
+            title = title,
+            stepsRaw = ScheduledPayload.encode(steps, parsed),
+            triggerAtMs = triggerAt,
+            timeZone = zone.id,
+            status = "Scheduled",
+            createdAt = requestedAt
+        )
+        val id = dao.insertChain(entity)
+        ReminderScheduler.scheduleChain(app, entity.copy(id = id))
+        val whenLabel = ReminderScheduler.formatTrigger(triggerAt, zone)
+        val timing = if (ReminderScheduler.exactAlarmsAllowed(app)) "" else " Android may delay it without exact-alarm access."
+        return Reply("Scheduled for $whenLabel. $title.$timing")
+    }
+
+    suspend fun handleScheduledBatch(
+        command: AgentCommand.ScheduledBatch,
+        conversationApp: String? = null,
+        requestedAt: Long = System.currentTimeMillis()
+    ): Reply {
+        val bodies = mutableListOf<String>()
+        var allOk = true
+        for (chain in command.chains) {
+            val r = handleScheduledChain(chain, conversationApp, requestedAt)
+            bodies += r.body
+            if (!r.completed) allOk = false
+        }
+        return Reply(bodies.joinToString("\n"), completed = allOk)
+    }
+
+    suspend fun handleReminder(command: AgentCommand.Reminder): Reply {
+        return when (command.action) {
+            "list" -> {
+                val active = dao.activeReminders()
+                if (active.isEmpty()) Reply("You have no active reminders.")
+                else Reply(active.take(6).joinToString(". ") {
+                    val whenText = ReminderScheduler.formatTrigger(it.triggerAtMs)
+                    if (it.triggerAtMs > 0L) "${it.title} ($whenText)" else it.title
+                } + ".")
+            }
+            "complete", "delete" -> {
+                val q = command.text?.trim().orEmpty()
+                if (q.isBlank()) return Reply("Specify which reminder to ${command.action}.", false)
+                val active = dao.activeReminders()
+                val matches = active.filter { it.title.contains(q, ignoreCase = true) }
+                val match = matches.singleOrNull { it.title.equals(q, true) } ?: matches.singleOrNull()
+                    ?: return Reply(if (matches.isEmpty()) "No active reminder matched “$q”." else "Multiple reminders matched “$q”. Be more specific.", false)
+                ReminderScheduler.cancel(app, match.id)
+                if (command.action == "complete") {
+                    dao.setReminderCompleted(match.id, true)
+                    Reply("Marked reminder “${match.title}” as done.")
+                } else {
+                    dao.deleteReminder(match.id)
+                    Reply("Deleted reminder “${match.title}”.")
+                }
+            }
+            else -> {
+                val title = command.text?.trim().orEmpty()
+                if (title.isBlank()) return Reply("Specify what you want to be reminded about.", false)
+                val zone = ZoneId.systemDefault()
+                val triggerAt = ReminderScheduler.parseTimeSpec(command.timeSpec, System.currentTimeMillis(), zone)
+                val entity = ReminderEntity(title = title, triggerAtMs = triggerAt, timeZone = zone.id)
+                val id = dao.insertReminder(entity)
+                if (triggerAt > 0L) {
+                    ReminderScheduler.schedule(app, entity.copy(id = id))
+                    Reply("Reminder saved for ${ReminderScheduler.formatTrigger(triggerAt, zone)}: $title.")
+                } else {
+                    Reply("Saved unscheduled reminder: $title.")
+                }
+            }
+        }
+    }
+
+    suspend fun handleNote(command: AgentCommand.Note): Reply {
+        return when (command.action) {
+            "list" -> {
+                val notes = dao.allNotes()
+                if (notes.isEmpty()) Reply("You have no saved notes.")
+                else Reply(notes.take(5).mapIndexed { i, n -> "${i + 1}. ${n.content}" }.joinToString(". ") + ".")
+            }
+            "search" -> {
+                val q = command.query?.trim().orEmpty()
+                val hits = dao.allNotes().filter { it.content.contains(q, ignoreCase = true) }
+                if (hits.isEmpty()) Reply("No notes matched “$q”.", false)
+                else Reply(hits.take(5).joinToString(". ") { it.content } + ".")
+            }
+            "delete" -> {
+                val q = command.query?.trim().orEmpty()
+                if (q.isBlank()) return Reply("Specify which note to delete.", false)
+                val all = dao.allNotes()
+                val matches = all.filter { it.content.contains(q, ignoreCase = true) }
+                val match = matches.singleOrNull()
+                    ?: return Reply(if (matches.isEmpty()) "No note matched “$q”." else "Multiple notes matched “$q”. Be more specific.", false)
+                dao.deleteNote(match.id)
+                Reply("Deleted note: ${match.content.take(60)}.")
+            }
+            else -> {
+                val body = command.content?.trim().orEmpty()
+                if (body.isBlank()) return Reply("Say what to save in the note.", false)
+                dao.insertNote(NoteEntity(content = body.take(500)))
+                Reply("Saved note.")
+            }
+        }
+    }
+
+    suspend fun handleRoutine(context: Context, command: AgentCommand.Routine, thread: String): Reply {
+        return when (command.action) {
+            "list" -> {
+                val routines = dao.allRoutines()
+                if (routines.isEmpty()) Reply("No saved routines yet.")
+                else Reply("Routines: " + routines.joinToString(", ") { it.name } + ".")
+            }
+            "delete" -> {
+                val name = command.name?.trim().orEmpty()
+                val target = dao.allRoutines().firstOrNull { it.name.equals(name, ignoreCase = true) }
+                    ?: return Reply("No routine named “$name”.", false)
+                dao.deleteRoutine(target.id)
+                Reply("Deleted routine ${target.name}.")
+            }
+            "create" -> {
+                val name = command.name?.trim().orEmpty()
+                val rawSteps = command.stepsRaw?.trim().orEmpty()
+                if (name.isBlank() || rawSteps.isBlank()) return Reply("Provide a routine name and steps.", false)
+                val pieces = splitRoutineSteps(rawSteps)
+                if (pieces.isEmpty() || pieces.size > 5) return Reply("A routine needs 1 to 5 supported steps.", false)
+                val parsed = pieces.map(AgentParser::parse)
+                if (parsed.any { it is AgentCommand.Unknown || it is AgentCommand.Routine }) {
+                    return Reply("One or more routine steps are unsupported.", false)
+                }
+                dao.insertRoutine(RoutineEntity(name = name, stepsRaw = pieces.joinToString("\n")))
+                Reply("Saved routine “$name” with ${pieces.size} steps.")
+            }
+            "run" -> {
+                val name = command.name?.trim().orEmpty()
+                val routine = dao.allRoutines().firstOrNull { it.name.equals(name, ignoreCase = true) }
+                    ?: return Reply("No routine named “$name”.", false)
+                val steps = routine.stepsRaw.lines().map(String::trim).filter(String::isNotBlank)
+                if (steps.isEmpty()) return Reply("Routine “${routine.name}” has no steps.", false)
+                val parsed = steps.map {
+                    AgentParser.parseMatched(it, app.preferences.fuzzyEnabled, app.preferences.matchThreshold.toDouble(), app.preferences.matchMargin.toDouble())
+                }
+                if (parsed.any { it is AgentCommand.Unknown || it is AgentCommand.Routine }) {
+                    return Reply("Routine “${routine.name}” contains an unsupported step.", false)
+                }
+                app.orchestrator.executeRoutineSteps(context, parsed, thread)
+            }
+            else -> Reply("Unsupported routine action.", false)
+        }
+    }
+
+    private fun splitRoutineSteps(raw: String): List<String> = raw
+        .split(Regex("\\s*(?:;|,\\s*(?:and then|then|and)?|\\s+(?:and then|then)\\s+|\\s+and\\s+)\\s*", RegexOption.IGNORE_CASE))
+        .map(String::trim)
+        .filter(String::isNotBlank)
+}

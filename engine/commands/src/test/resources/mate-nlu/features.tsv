@@ -1,0 +1,41 @@
+feature_example	paraphrase	expected	implementation	context_or_chain	failure_recovery	observable_result
+Bro	Hey Mate	Facts:HELLO	Vosk wake	Enable voice, then say Bro	Microphone denied or toggle off: no wake	Acknowledgement and command readiness
+Go to sleep	Stop listening	Facts:SLEEP	BroVoiceService	Say it after a reply	Already off: no active capture	Voice Activation Off
+Pause Mate	Pause	Utility:pause	BroVoiceService.pause	Pause during a task	Voice unavailable: cancel current task	Interaction pauses
+Stop	Be quiet	StopReading	ActionOrchestrator and reader	Say it during reading	No active task: no-op	Playback stops
+What did you hear?	What did I say?	Utility:heard	VoiceDiagnostics	Ask after speaking	No retained transcript: explain	Last session transcript shown
+Why didn't that work?	Why didn’t that work?	Utility:why	VoiceDiagnostics	Ask after a failed action	No failure saved: explain	Failure reason shown
+Open Spotify	Launch Calculator	Open:Calculator	InstalledApps	Open Spotify then close app	Protected or missing app: refuse	Verified foreground or Home
+Back	Go home	Home	AccessibilityEngine	Open Spotify then go back	Android declines navigation: no success claim	Home or previous screen
+Up	Scroll down slightly	Scroll:down:true	AccessibilityEngine.move	Say Down in feed	End of list: report no movement	Verified axis change
+Where am I?	Where am I in the app?	Utility:where	ScreenExplorerController	Ask after opening an app	Protected screen: decline	Current app and controls
+Show names	Please show names	Explore:names	NumberedActionOverlay	Say on an accessible screen	No visible controls: explain	Names anchored to controls
+Hide names	Mate, hide names	Explore:hide names	NumberedActionOverlay	Show then hide names	Overlay missing: safe no-op	Names removed
+Refresh names	Could you refresh names?	Explore:names	ScreenUnderstandingEngine	Refresh after changing screens	Unavailable root: no stale mapping	Names recaptured
+Show buttons	Hide numbered buttons	Explore:hide	NumberedActionOverlay	Show buttons then tap 2	Mapping expired: refresh	Numbers shown, refreshed or hidden
+Click Search	Press Home	Select:Home	ScreenExplorerController	Show buttons then tap 2	Duplicate control: request choice	Verified node activation
+Enable notifications	Collapse details	ElementAction:collapse:details	ScreenExplorerController	Collapse an open section	Unsupported action: report decline	Visible state change
+Screen Explorer	Read all buttons	Explore:all	ScreenExplorerController	Open explorer then read more options	Unavailable root: stop	Accessible controls listed
+Type hello	Replace seven in Locker Number	Type:seven:true:Locker Number	ContextualTasks	Type with a field selected	Multiple fields: choose one	Exact text observed
+Enter	Submit	Submit	QueryControllers or ContextualTasks	Enter after filling a field	No eligible field or review required	Observed submission or review prompt
+Search for a computer	Look up autumn equinox	Search:autumn equinox	QueryControllers and reader	Search then provide query	External result absent: explain	Query entered and result read when exposed
+Search here for 505	Search this app for Sparrow	AppSearch:Sparrow	ContextualTasks.search	Open Spotify and search for 505	Missing accessible search field: report	Search text verified
+Read it	Continue reading	ReadMore	ContinuousScreenReader	Read from hello, then From 2	Duplicate phrase: choose occurrence	Reading from expected point
+Save reading position	Please save reading position	Utility:bookmark	ContinuousScreenReader	Bookmark while reading	No reading position: explain	Marker retained in memory
+Resume reading	Bro, resume reading	Utility:resume	ContinuousScreenReader	Return to the original document first	Original content changed: stop	Reading resumes from marker
+Open contact Example	Open contact MateFixture	Communicate:OpenContact:MateFixture::	CommunicationActions	Say after opening WhatsApp	Duplicate contact: choose or use exact distinct name	Chat opens with no message sent
+Message Example helo	Send Indigo "pls dont spellcheck!  ok?"	Communicate:Message:Indigo:pls dont spellcheck!  ok?:	CommunicationActions picker, draft and Send	Open WhatsApp and message Mama helo	Weak or ambiguous identity: no send	Exact message and observed send outcome
+Dial 5550100	Call 5550199	Communicate:Dial:5550199::	Dial intent or WhatsApp call adapter	Open WhatsApp and select MateFixture and call	Missing permissions or uncertain recipient: refuse	Dialer opens or call requested once
+What will you do?	Please tell me what you'll do	Utility:preview	ActionOrchestrator preview	Ask after staging a task	Empty plan: explain	Preview appears without execution
+Undo	Undo it	Utility:undo	ContextualTasks	Say after a supported edit	Original field changed: refuse	Verified state restoration
+Check battery	What is my battery level?	Facts:BATTERY	CommandRunner and BatteryManager	Ask for time after a battery reply	Unsupported reading: report unavailable	Local fact returned
+What is 25% of 480?	Convert 8 km to miles	Calculate:Convert 8 km to miles	OfflineCalculator	Change numbers in a complete expression	Unsupported units: use supported expression	Offline calculated value
+Show my reminders	Remind me in two minutes to stir the soup	Reminder:add:stir the soup:in two minutes	TasksExecutor and AlarmManager	Create then complete a named reminder	Ambiguous title: specify it	Reminder persists or notification occurs
+Show my notes	Remember that the practice code is blue	Note:add:the practice code is blue:	TasksExecutor and Room	Save then find a note by keyword	Multiple delete matches: refine query	Saved note appears
+Show routines	Execute routine evening	Routine:run:evening:	TasksExecutor and ActionOrchestrator	Create then run a routine	Missing routine or unsupported step: report	Ordered routine steps observed
+Turn on flashlight	Quieter	DeviceControl:volume_down:	DeviceControlExecutor	Skip track while media plays	Clock app or flash hardware absent: explain	Device system handles supported action
+Read my notifications	Reply to Fixture Banner with all good!	Notifications:reply:Fixture Banner:all good	MateNotificationListener and RemoteInput	Read first then specify one sender	Permission absent or duplicate: no dispatch	Notification read or provider accepts a reply
+Open WhatsApp and send Example helo in 1 minute	Send Rowan "ok—brb." after three minutes	ScheduledChain:180000:Communicate:Message:Rowan:ok—brb.:	TasksExecutor, Room and AlarmManager	Send Mama helo in 1 minute with WhatsApp as default	Locked or missing controls: pending	Stored due and one eligible dispatch
+Show banned people	List banned people	Ban:list:all:	BannedPeopleManager and Room	Ban phone 5550199 then list	Screening role absent: explain unavailable enforcement	Local list updates with platform-controlled enforcement
+Scroll down until you find Details	Scroll up until you see Library	Goal:Library:up	GoalPlanner	Open Spotify then find and click Library	Target absent after bounded scan: stop	Target found or safe end
+Nickname Spotify as music	Nickname Calculator to maths	Alias:app:maths:Calculator	AppNicknameStore and control aliases	Use alias after naming it	Ambiguous target or changed screen: refuse	Alias saved and used to resolve its target

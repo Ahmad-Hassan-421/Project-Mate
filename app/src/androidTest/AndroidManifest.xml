@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity android:name="dev.mate.assistant.ControlFixtureActivity" android:exported="true" android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        <activity android:name="dev.mate.assistant.ExplorerFixtureActivity" android:exported="true" android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        <uses-library android:name="android.test.runner" />
+        <uses-library android:name="android.test.base" />
+    </application>
+</manifest>

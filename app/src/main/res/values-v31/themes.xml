@@ -1,0 +1,9 @@
+<resources>
+    <style name="MateLaunch" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/mate_splash_canvas</item>
+        <item name="android:windowSplashScreenBackground">@color/mate_splash_canvas</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/mate_launch_blank</item>
+        <item name="android:statusBarColor">@color/mate_navy</item>
+        <item name="android:navigationBarColor">@color/mate_navy</item>
+    </style>
+</resources>
