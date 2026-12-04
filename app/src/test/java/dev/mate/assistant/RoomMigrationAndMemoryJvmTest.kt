@@ -1,0 +1,121 @@
+package dev.mate.assistant
+
+import androidx.sqlite.db.SupportSQLiteDatabase
+import dev.mate.tools.JsonCodec
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.File
+import java.lang.reflect.Proxy
+import java.sql.Connection
+import java.sql.DriverManager
+
+class RoomMigrationAndMemoryJvmTest {
+
+    @Test
+    fun migration1To2ExecutesCleanlyOnRealV1SchemaWithZeroDataLoss() {
+        val schemaFile = listOf(
+            File("schemas/dev.mate.assistant.MateTasksStore/1.json"),
+            File("app/schemas/dev.mate.assistant.MateTasksStore/1.json")
+        ).first { it.exists() }
+        val root = JsonCodec.parseObject(schemaFile.readText()).getOrThrow()
+        @Suppress("UNCHECKED_CAST")
+        val dbObj = root["database"] as Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        val entities = dbObj["entities"] as List<Map<String, Any?>>
+
+        DriverManager.getConnection("jdbc:sqlite::memory:").use { conn ->
+            conn.createStatement().use { stmt ->
+                for (entity in entities) {
+                    val table = entity["tableName"] as String
+                    val createSql = (entity["createSql"] as String).replace("\${TABLE_NAME}", table)
+                    stmt.execute(createSql)
+                    @Suppress("UNCHECKED_CAST")
+                    val indices = entity["indices"] as? List<Map<String, Any?>> ?: emptyList()
+                    for (idx in indices) {
+                        val idxSql = (idx["createSql"] as String).replace("\${TABLE_NAME}", table)
+                        stmt.execute(idxSql)
+                    }
+                }
+
+                // Seed v0.9.6 data into every v1 table
+                stmt.execute("INSERT INTO reminders (title, triggerAtMs, timeZone, completed, createdAt) VALUES ('Check oven', 9000, 'UTC', 0, 100)")
+                stmt.execute("INSERT INTO notes (content, createdAt) VALUES ('Gate code is 4412', 100)")
+                stmt.execute("INSERT INTO routines (name, stepsRaw, createdAt) VALUES ('morning', 'check battery', 100)")
+                stmt.execute("INSERT INTO scheduled_chains (title, stepsRaw, triggerAtMs, timeZone, status, lastOutput, createdAt) VALUES ('Morning ping', '[]', 9000, 'UTC', 'Scheduled', '', 100)")
+                stmt.execute("INSERT INTO banned_people (kind, displayName, identifier, normalizedKey, muteMessages, autoAnswer, createdAt) VALUES ('PHONE', 'Spam', '03001234567', '3001234567', 1, 1, 100)")
+                stmt.execute("INSERT INTO banned_call_records (source, personLabel, identifier, actionTaken, durationSec, createdAt) VALUES ('Phone', 'Spam', '03001234567', 'Rejected', 0, 100)")
+                stmt.execute("INSERT INTO auton_lessons (kind, patternKey, contextPkg, resolution, failureReason, failCount, successCount, updatedAt) VALUES ('PHRASE_FIX', 'check juice', '', 'check battery', '', 0, 2, 100)")
+            }
+
+            // Execute Room Migration(1, 2)
+            MateTasksStore.MIGRATION_1_2.migrate(jdbcProxy(conn))
+
+            // Assert zero data loss on all v1 tables
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery("SELECT title FROM reminders").use { rs ->
+                    assertTrue(rs.next()); assertEquals("Check oven", rs.getString(1))
+                }
+                stmt.executeQuery("SELECT content FROM notes").use { rs ->
+                    assertTrue(rs.next()); assertEquals("Gate code is 4412", rs.getString(1))
+                }
+                stmt.executeQuery("SELECT name FROM routines").use { rs ->
+                    assertTrue(rs.next()); assertEquals("morning", rs.getString(1))
+                }
+                stmt.executeQuery("SELECT title FROM scheduled_chains").use { rs ->
+                    assertTrue(rs.next()); assertEquals("Morning ping", rs.getString(1))
+                }
+                stmt.executeQuery("SELECT normalizedKey FROM banned_people").use { rs ->
+                    assertTrue(rs.next()); assertEquals("3001234567", rs.getString(1))
+                }
+                stmt.executeQuery("SELECT actionTaken FROM banned_call_records").use { rs ->
+                    assertTrue(rs.next()); assertEquals("Rejected", rs.getString(1))
+                }
+                stmt.executeQuery("SELECT patternKey FROM auton_lessons").use { rs ->
+                    assertTrue(rs.next()); assertEquals("check juice", rs.getString(1))
+                }
+
+                // Verify new v2 tables accept inserts and queries
+                stmt.execute(
+                    "INSERT INTO memory_chunks (uuid, type, content, embedding, importanceScore, createdAt, updatedAt, lastAccessedAt, accessCount, originDeviceId, privacyRedacted) " +
+                        "VALUES ('u-1', 'NOTE', 'Gate code 4412', X'0000803F', 0.9, 100, 100, 100, 1, 'android-test', 0)"
+                )
+                stmt.execute(
+                    "INSERT INTO entity_nodes (uuid, kind, name, canonicalKey, metadataJson, updatedAt, originDeviceId) " +
+                        "VALUES ('e-1', 'CONTACT', 'Ali', 'ali', '{}', 100, 'android-test')"
+                )
+                stmt.execute(
+                    "INSERT INTO commitments (uuid, title, counterpartyEntityId, dueAt, status, sourceRef, confidence, createdAt, updatedAt, originDeviceId) " +
+                        "VALUES ('c-1', 'Send slides', 1, 5000, 'OPEN', 'chat:1', 0.9, 100, 100, 'android-test')"
+                )
+                stmt.executeQuery("SELECT COUNT(*) FROM memory_chunks").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
+                stmt.executeQuery("SELECT COUNT(*) FROM entity_nodes").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
+                stmt.executeQuery("SELECT COUNT(*) FROM commitments").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
+            }
+        }
+    }
+
+    private fun jdbcProxy(conn: Connection): SupportSQLiteDatabase = Proxy.newProxyInstance(
+        SupportSQLiteDatabase::class.java.classLoader,
+        arrayOf(SupportSQLiteDatabase::class.java)
+    ) { _, method, args ->
+        when (method.name) {
+            "execSQL" -> {
+                val sql = args[0] as String
+                if (args.size == 1) {
+                    conn.createStatement().use { it.execute(sql) }
+                } else {
+                    @Suppress("UNCHECKED_CAST")
+                    val bindArgs = args[1] as Array<out Any?>
+                    conn.prepareStatement(sql).use { ps ->
+                        bindArgs.forEachIndexed { idx, v -> ps.setObject(idx + 1, v) }
+                        ps.execute()
+                    }
+                }
+                null
+            }
+            "isOpen" -> !conn.isClosed
+            "close" -> { conn.close(); null }
+            else -> throw UnsupportedOperationException("Unsupported SupportSQLiteDatabase method: ${method.name}")
+        }
+    } as SupportSQLiteDatabase
+}

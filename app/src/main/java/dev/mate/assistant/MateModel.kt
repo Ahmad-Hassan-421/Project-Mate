@@ -59,6 +59,7 @@ class MateApp : Application() {
             tasksStore.tasks().upcomingReminders(started).forEach { ReminderScheduler.schedule(this@MateApp, it) }
             tasksStore.tasks().upcomingChains(started).forEach { ReminderScheduler.scheduleChain(this@MateApp, it) }
             ReminderScheduler.resumeDueChains(this@MateApp)
+            memoryEngine.scheduleBackgroundConsolidation()
         }
     }
     fun saveFinalResult(id: String, message: String, success: Boolean) {
@@ -68,6 +69,7 @@ class MateApp : Application() {
     internal val diagnostics by lazy { VoiceDiagnostics(this) }
     val preferences by lazy { AgentPreferences(this) }
     internal val auton by lazy { AutonMemoryManager(this) }
+    internal val memoryEngine by lazy { MemoryEngine(this) }
     val orchestrator by lazy { ActionOrchestrator(this) }
     internal val reader by lazy { ContinuousScreenReader(this) }
     val speaker by lazy { MateSpeaker(this) }
@@ -80,7 +82,7 @@ class MateApp : Application() {
         }
     }
     val store by lazy { Room.databaseBuilder(this, MateStore::class.java, "mate.db").addMigrations(MateStore.MIGRATION_1_2).build() }
-    val tasksStore by lazy { Room.databaseBuilder(this, MateTasksStore::class.java, "mate_tasks.db").build() }
+    val tasksStore by lazy { Room.databaseBuilder(this, MateTasksStore::class.java, "mate_tasks.db").addMigrations(MateTasksStore.MIGRATION_1_2).build() }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)

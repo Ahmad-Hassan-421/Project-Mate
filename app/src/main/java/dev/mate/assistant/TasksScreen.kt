@@ -254,25 +254,48 @@ internal fun AutonMemoryAndNotesScreen(
     val notes by dao.observeNotes().collectAsState(emptyList())
     val routines by dao.observeRoutines().collectAsState(emptyList())
     val lessons by dao.observeLessons().collectAsState(emptyList())
+    val memories by dao.observeMemoryChunks().collectAsState(emptyList())
+    val commitments by dao.observeCommitments().collectAsState(emptyList())
     val scope = rememberCoroutineScope()
     var section by remember { mutableStateOf(0) }
     var noteDraft by remember { mutableStateOf("") }
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         TextButton(onClick = onClose) { Text("‹  Back") }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("Auton 2.0 Memory (${lessons.size})", "Notes (${notes.size})", "Routines (${routines.size})").forEachIndexed { i, label ->
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(
+                "Memory (${lessons.size + memories.size})",
+                "Commitments (${commitments.count { it.status == "OPEN" }})",
+                "Notes (${notes.size})",
+                "Routines (${routines.size})"
+            ).forEachIndexed { i, label ->
                 FilterChip(selected = section == i, onClick = { section = i }, label = { Text(label) })
             }
         }
         when (section) {
             0 -> {
-                if (lessons.isNotEmpty()) {
-                    TextButton(onClick = { scope.launch { dao.clearLessons() } }) { Text("Reset Auton 2.0 memory") }
+                if (lessons.isNotEmpty() || memories.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (lessons.isNotEmpty()) TextButton(onClick = { scope.launch { dao.clearLessons() } }) { Text("Reset lessons") }
+                        if (memories.isNotEmpty()) TextButton(onClick = { scope.launch { dao.clearMemoryChunks() } }) { Text("Clear vector memory") }
+                    }
                 }
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (lessons.isEmpty()) item { Text("Auton 2.0 learns automatically whenever you correct commands or when it adapts after a failure.") }
-                    items(lessons, key = { it.id }) { lesson ->
+                    if (lessons.isEmpty() && memories.isEmpty()) item {
+                        Text("Auton 2.0 stores vector facts, preferences, notes, and adaptive lessons locally.")
+                    }
+                    items(memories, key = { "mem_${it.id}" }) { mem ->
+                        Card(Modifier.fillMaxWidth()) {
+                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("${mem.type} · importance ${"%.2f".format(mem.importanceScore)}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                    Text(mem.content, style = MaterialTheme.typography.bodySmall)
+                                }
+                                TextButton(onClick = { scope.launch { dao.deleteMemoryChunk(mem.id) } }) { Text("Forget") }
+                            }
+                        }
+                    }
+                    items(lessons, key = { "les_${it.id}" }) { lesson ->
                         Card(Modifier.fillMaxWidth()) {
                             Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
@@ -289,11 +312,34 @@ internal fun AutonMemoryAndNotesScreen(
                 }
             }
             1 -> {
+                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (commitments.isEmpty()) item { Text("No tracked commitments yet.") }
+                    items(commitments, key = { it.id }) { item ->
+                        Card(Modifier.fillMaxWidth()) {
+                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(item.title, style = MaterialTheme.typography.titleSmall)
+                                    val due = if (item.dueAt > 0L) " · Due ${ReminderScheduler.formatTrigger(item.dueAt)}" else ""
+                                    Text("${item.status}$due", style = MaterialTheme.typography.bodySmall)
+                                }
+                                if (item.status == "OPEN") {
+                                    TextButton(onClick = { scope.launch { dao.updateCommitmentStatus(item.id, "DONE", System.currentTimeMillis()) } }) { Text("Done") }
+                                }
+                                TextButton(onClick = { scope.launch { dao.deleteCommitment(item.id) } }) { Text("Delete") }
+                            }
+                        }
+                    }
+                }
+            }
+            2 -> {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(noteDraft, { noteDraft = it.take(300) }, label = { Text("Quick note") }, modifier = Modifier.weight(1f))
                     Button(enabled = noteDraft.isNotBlank(), onClick = {
                         val txt = noteDraft.trim(); noteDraft = ""
-                        scope.launch { dao.insertNote(NoteEntity(content = txt)) }
+                        scope.launch {
+                            dao.insertNote(NoteEntity(content = txt))
+                            app.memoryEngine.remember("NOTE", txt, importanceScore = 0.8f)
+                        }
                     }) { Text("Save") }
                 }
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -302,7 +348,12 @@ internal fun AutonMemoryAndNotesScreen(
                         Card(Modifier.fillMaxWidth()) {
                             Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(n.content, Modifier.weight(1f))
-                                TextButton(onClick = { scope.launch { dao.deleteNote(n.id) } }) { Text("Delete") }
+                                TextButton(onClick = {
+                                    scope.launch {
+                                        dao.deleteNote(n.id)
+                                        app.memoryEngine.removeNoteMemory(n.content)
+                                    }
+                                }) { Text("Delete") }
                             }
                         }
                     }

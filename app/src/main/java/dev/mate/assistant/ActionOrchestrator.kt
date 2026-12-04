@@ -21,7 +21,7 @@ class ActionOrchestrator(private val app: MateApp) {
     val description = MutableStateFlow("")
     private val lock = Mutex()
     private val communication = CommunicationActions(app)
-    internal val memory = SessionMemory()
+    internal val memory get() = app.memoryEngine.workingContext.session
     private var memoryThread: String? = null
     private val tasksExecutor by lazy { TasksExecutor(app) }
     private val deviceControl by lazy { DeviceControlExecutor(app) }
@@ -112,7 +112,7 @@ class ActionOrchestrator(private val app: MateApp) {
 
     internal fun clearSensitiveState() {
         cancel()
-        memory.clear()
+        app.memoryEngine.workingContext.clear()
         MateNotificationListener.clear()
         readingPackage = ""
         readingLines = emptyList()
@@ -223,8 +223,11 @@ class ActionOrchestrator(private val app: MateApp) {
                 running = currentCoroutineContext()[Job]
                 val currentPkg = MateControls.active?.currentPackage().orEmpty()
                 if (memoryThread != thread) {
-                    memory.clear()
+                    app.memoryEngine.workingContext.switchThread(thread)
                     memoryThread = thread
+                }
+                if (!preferences.privacyMode) {
+                    app.memoryEngine.workingContext.updateScreen(currentPkg)
                 }
                 ensureToolsRegistered()
                 val autonPlan = if (awaitingInput) {
@@ -321,6 +324,10 @@ class ActionOrchestrator(private val app: MateApp) {
                         result.completed, status, MateControls.active?.currentPackage().orEmpty())
                     if (!result.completed) app.diagnostics.fail(if (preferences.privacyMode || privatePayload(parsed)) safeFailure(parsed, result.body) else result.body)
                     app.auton.learnOutcome(raw, effectiveRaw, parsed, currentPkg, result.completed, result.body)
+                    if (!preferences.privacyMode && !isPayload) {
+                        app.memoryEngine.workingContext.recordObservation(parsed.javaClass.simpleName, result.body)
+                        app.memoryEngine.captureFromUtterance(raw, result.body, requestId, result.completed)
+                    }
                     update(if(awaitingInput) ExecutionState.AWAITING_INPUT else if (result.completed) ExecutionState.COMPLETED else ExecutionState.FAILED, result.body.take(90))
                     result.body
                 } catch (cancel: CancellationException) {

@@ -1,6 +1,8 @@
 package dev.mate.assistant
 
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "reminders")
@@ -74,6 +76,77 @@ data class AutonLessonEntity(
     val failCount: Int = 0,
     val successCount: Int = 0,
     val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "memory_chunks",
+    indices = [Index(value = ["uuid"], unique = true), Index(value = ["type"]), Index(value = ["updatedAt"])]
+)
+data class MemoryChunkEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uuid: String,
+    val type: String, // FACT | PREFERENCE | EPISODE | NOTE | LESSON
+    val content: String,
+    val embedding: ByteArray,
+    val importanceScore: Float = 0.5f,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val lastAccessedAt: Long = System.currentTimeMillis(),
+    val accessCount: Int = 0,
+    val originDeviceId: String = "",
+    val privacyRedacted: Boolean = false
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is MemoryChunkEntity) return false
+        return id == other.id && uuid == other.uuid && type == other.type && content == other.content &&
+            embedding.contentEquals(other.embedding) && importanceScore == other.importanceScore &&
+            createdAt == other.createdAt && updatedAt == other.updatedAt &&
+            lastAccessedAt == other.lastAccessedAt && accessCount == other.accessCount &&
+            originDeviceId == other.originDeviceId && privacyRedacted == other.privacyRedacted
+    }
+
+    override fun hashCode(): Int {
+        var result = id.hashCode()
+        result = 31 * result + uuid.hashCode()
+        result = 31 * result + type.hashCode()
+        result = 31 * result + content.hashCode()
+        result = 31 * result + embedding.contentHashCode()
+        return result
+    }
+}
+
+@Entity(
+    tableName = "entity_nodes",
+    indices = [Index(value = ["uuid"], unique = true), Index(value = ["canonicalKey"])]
+)
+data class EntityNodeEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uuid: String,
+    val kind: String, // CONTACT | APP | ROUTINE | PREFERENCE | TOPIC
+    val name: String,
+    val canonicalKey: String,
+    val metadataJson: String = "{}",
+    val updatedAt: Long = System.currentTimeMillis(),
+    val originDeviceId: String = ""
+)
+
+@Entity(
+    tableName = "commitments",
+    indices = [Index(value = ["uuid"], unique = true), Index(value = ["status", "dueAt"]), Index(value = ["counterpartyEntityId"])]
+)
+data class CommitmentEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uuid: String,
+    val title: String,
+    val counterpartyEntityId: Long? = null,
+    val dueAt: Long = 0L,
+    val status: String = "OPEN", // OPEN | DONE | SNOOZED | EXPIRED
+    val sourceRef: String = "",
+    val confidence: Float = 0.8f,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val originDeviceId: String = ""
 )
 
 @Dao
@@ -200,6 +273,68 @@ interface TasksDao {
 
     @Query("DELETE FROM auton_lessons")
     suspend fun clearLessons()
+
+    // Layer 2: Vectorized Semantic & Episodic Memory
+    @Query("SELECT * FROM memory_chunks WHERE privacyRedacted = 0 ORDER BY lastAccessedAt DESC LIMIT :limit")
+    suspend fun recentMemoryChunks(limit: Int = 250): List<MemoryChunkEntity>
+
+    @Query("SELECT * FROM memory_chunks WHERE type = :type AND privacyRedacted = 0 ORDER BY updatedAt DESC")
+    suspend fun memoryChunksByType(type: String): List<MemoryChunkEntity>
+
+    @Query("SELECT * FROM memory_chunks ORDER BY updatedAt DESC")
+    fun observeMemoryChunks(): Flow<List<MemoryChunkEntity>>
+
+    @Insert
+    suspend fun insertMemoryChunk(chunk: MemoryChunkEntity): Long
+
+    @Update
+    suspend fun updateMemoryChunk(chunk: MemoryChunkEntity)
+
+    @Query("UPDATE memory_chunks SET lastAccessedAt = :accessedAt, accessCount = accessCount + 1 WHERE id IN (:ids)")
+    suspend fun touchMemoryChunks(ids: List<Long>, accessedAt: Long)
+
+    @Query("DELETE FROM memory_chunks WHERE id = :id")
+    suspend fun deleteMemoryChunk(id: Long)
+
+    @Query("DELETE FROM memory_chunks WHERE type = :type AND content = :content")
+    suspend fun deleteMemoryChunksByContent(type: String, content: String)
+
+    @Query("DELETE FROM memory_chunks")
+    suspend fun clearMemoryChunks()
+
+    // Layer 3: Structured Entities & Commitments
+    @Query("SELECT * FROM entity_nodes WHERE kind = :kind AND canonicalKey = :canonicalKey LIMIT 1")
+    suspend fun findEntity(kind: String, canonicalKey: String): EntityNodeEntity?
+
+    @Query("SELECT * FROM entity_nodes ORDER BY updatedAt DESC LIMIT 200")
+    fun observeEntities(): Flow<List<EntityNodeEntity>>
+
+    @Insert
+    suspend fun insertEntity(entity: EntityNodeEntity): Long
+
+    @Update
+    suspend fun updateEntity(entity: EntityNodeEntity)
+
+    @Query("SELECT * FROM commitments ORDER BY CASE WHEN status = 'OPEN' THEN 0 WHEN status = 'SNOOZED' THEN 1 ELSE 2 END ASC, CASE WHEN dueAt > 0 THEN dueAt ELSE 9223372036854775807 END ASC, updatedAt DESC")
+    fun observeCommitments(): Flow<List<CommitmentEntity>>
+
+    @Query("SELECT * FROM commitments WHERE status IN ('OPEN', 'SNOOZED') ORDER BY CASE WHEN dueAt > 0 THEN dueAt ELSE 9223372036854775807 END ASC")
+    suspend fun activeCommitments(): List<CommitmentEntity>
+
+    @Query("SELECT * FROM commitments WHERE status = 'OPEN' AND dueAt > 0 AND dueAt <= :beforeMs")
+    suspend fun overdueCommitments(beforeMs: Long): List<CommitmentEntity>
+
+    @Insert
+    suspend fun insertCommitment(commitment: CommitmentEntity): Long
+
+    @Query("UPDATE commitments SET status = :status, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateCommitmentStatus(id: Long, status: String, updatedAt: Long)
+
+    @Query("UPDATE commitments SET status = 'DONE', updatedAt = :updatedAt WHERE sourceRef = :sourceRef AND status = 'OPEN'")
+    suspend fun completeCommitmentsBySource(sourceRef: String, updatedAt: Long)
+
+    @Query("DELETE FROM commitments WHERE id = :id")
+    suspend fun deleteCommitment(id: Long)
 }
 
 @Database(
@@ -210,10 +345,79 @@ interface TasksDao {
         ScheduledChainEntity::class,
         BannedPersonEntity::class,
         BannedCallRecordEntity::class,
-        AutonLessonEntity::class
+        AutonLessonEntity::class,
+        MemoryChunkEntity::class,
+        EntityNodeEntity::class,
+        CommitmentEntity::class
     ],
-    version = 1
+    version = 2
 )
 abstract class MateTasksStore : RoomDatabase() {
     abstract fun tasks(): TasksDao
+
+    companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `memory_chunks` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `uuid` TEXT NOT NULL,
+                        `type` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `embedding` BLOB NOT NULL,
+                        `importanceScore` REAL NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `lastAccessedAt` INTEGER NOT NULL,
+                        `accessCount` INTEGER NOT NULL,
+                        `originDeviceId` TEXT NOT NULL,
+                        `privacyRedacted` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_memory_chunks_uuid` ON `memory_chunks` (`uuid`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memory_chunks_type` ON `memory_chunks` (`type`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memory_chunks_updatedAt` ON `memory_chunks` (`updatedAt`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `entity_nodes` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `uuid` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `canonicalKey` TEXT NOT NULL,
+                        `metadataJson` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `originDeviceId` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_entity_nodes_uuid` ON `entity_nodes` (`uuid`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_entity_nodes_canonicalKey` ON `entity_nodes` (`canonicalKey`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `commitments` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `uuid` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `counterpartyEntityId` INTEGER,
+                        `dueAt` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `sourceRef` TEXT NOT NULL,
+                        `confidence` REAL NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `originDeviceId` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_commitments_uuid` ON `commitments` (`uuid`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_status_dueAt` ON `commitments` (`status`, `dueAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_counterpartyEntityId` ON `commitments` (`counterpartyEntityId`)")
+            }
+        }
+    }
 }

@@ -99,6 +99,7 @@ internal class TasksExecutor(private val app: MateApp) {
                 ReminderScheduler.cancel(app, match.id)
                 if (command.action == "complete") {
                     dao.setReminderCompleted(match.id, true)
+                    dao.completeCommitmentsBySource("reminder:${match.id}", System.currentTimeMillis())
                     Reply("Marked reminder “${match.title}” as done.")
                 } else {
                     dao.deleteReminder(match.id)
@@ -112,6 +113,7 @@ internal class TasksExecutor(private val app: MateApp) {
                 val triggerAt = ReminderScheduler.parseTimeSpec(command.timeSpec, System.currentTimeMillis(), zone)
                 val entity = ReminderEntity(title = title, triggerAtMs = triggerAt, timeZone = zone.id)
                 val id = dao.insertReminder(entity)
+                app.memoryEngine.trackCommitment(title = title, dueAtMs = triggerAt, sourceRef = "reminder:$id")
                 if (triggerAt > 0L) {
                     ReminderScheduler.schedule(app, entity.copy(id = id))
                     Reply("Reminder saved for ${ReminderScheduler.formatTrigger(triggerAt, zone)}: $title.")
@@ -131,7 +133,7 @@ internal class TasksExecutor(private val app: MateApp) {
             }
             "search" -> {
                 val q = command.query?.trim().orEmpty()
-                val hits = dao.allNotes().filter { it.content.contains(q, ignoreCase = true) }
+                val hits = app.memoryEngine.searchNotesSemantic(q, limit = 5)
                 if (hits.isEmpty()) Reply("No notes matched “$q”.", false)
                 else Reply(hits.take(5).joinToString(". ") { it.content } + ".")
             }
@@ -143,12 +145,15 @@ internal class TasksExecutor(private val app: MateApp) {
                 val match = matches.singleOrNull()
                     ?: return Reply(if (matches.isEmpty()) "No note matched “$q”." else "Multiple notes matched “$q”. Be more specific.", false)
                 dao.deleteNote(match.id)
+                app.memoryEngine.removeNoteMemory(match.content)
                 Reply("Deleted note: ${match.content.take(60)}.")
             }
             else -> {
                 val body = command.content?.trim().orEmpty()
                 if (body.isBlank()) return Reply("Say what to save in the note.", false)
-                dao.insertNote(NoteEntity(content = body.take(500)))
+                val clipped = body.take(500)
+                dao.insertNote(NoteEntity(content = clipped))
+                app.memoryEngine.remember(type = "NOTE", content = clipped, importanceScore = 0.8f)
                 Reply("Saved note.")
             }
         }

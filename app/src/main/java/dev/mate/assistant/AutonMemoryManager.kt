@@ -54,8 +54,9 @@ internal class AutonMemoryManager(private val app: MateApp) {
                 updatedAt = it.updatedAt
             )
         }
+        val workingInput = if (prefs.privacyMode) raw else app.memoryEngine.workingContext.resolveCoreference(raw)
         val plan = reasonerV2.plan(
-            raw = raw,
+            raw = workingInput,
             currentPkg = currentPkg,
             memory = memory,
             lessons = lessons,
@@ -74,11 +75,13 @@ internal class AutonMemoryManager(private val app: MateApp) {
     ): AutonV2Outcome {
         return reasonerV2.executePlan(plan, ctx) {
             val battery = runCatching { CommandRunner(app).readBattery() }.getOrNull()
-            val memorySnippets = if (ctx.privacyMode) emptyList() else buildList {
+            val (semanticMemories, openCommitments) = app.memoryEngine.buildPromptContext(plan.resolvedInput)
+            val fallbackSnippets = if (ctx.privacyMode) emptyList() else buildList {
                 memory.lastApp?.let { add("Recent app: $it") }
                 memory.lastContact?.let { add("Recent contact: $it") }
                 memory.lastQuery?.let { add("Recent query: $it") }
             }
+            val memorySnippets = if (semanticMemories.isNotEmpty()) semanticMemories else fallbackSnippets
             DeviceStateSnapshot(
                 activePackage = ctx.currentPackage,
                 batteryPercent = battery?.percent,
@@ -87,6 +90,7 @@ internal class AutonMemoryManager(private val app: MateApp) {
                 isLocked = ctx.isDeviceLocked,
                 privacyMode = ctx.privacyMode,
                 memorySnippets = memorySnippets,
+                activeCommitments = openCommitments,
                 availableTools = toolRegistry.search(plan.resolvedInput, maxResults = 10, allowNetwork = ctx.allowNetwork)
             )
         }
