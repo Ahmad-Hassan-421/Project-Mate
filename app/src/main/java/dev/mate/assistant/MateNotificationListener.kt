@@ -35,6 +35,15 @@ class MateNotificationListener : NotificationListenerService() {
         internal val recent = MutableStateFlow<List<NotificationSummary>>(emptyList())
 
         fun clear() { recent.value = emptyList() }
+
+        fun hasReplyableNotificationFor(recipient: String): Boolean {
+            if (active == null) return false
+            val key = CommunicationPolicy.recipientKey(recipient)
+            if (key.isBlank()) return false
+            return recent.value.count {
+                CommunicationPolicy.recipientKey(it.sender) == key && it.replyAction != null
+            } == 1
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)

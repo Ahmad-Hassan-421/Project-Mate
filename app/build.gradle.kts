@@ -28,6 +28,8 @@ dependencies {
         "${android.sdkDirectory}/platforms/android-34/optional/android.test.base.jar"))
     implementation("com.alphacephei:vosk-android:0.3.47")
     implementation(project(":engine:commands"))
+    implementation(project(":engine:tools"))
+    testImplementation("junit:junit:4.13.2")
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("androidx.activity:activity-compose:1.8.2")
     implementation("androidx.compose.material3:material3:1.2.0")

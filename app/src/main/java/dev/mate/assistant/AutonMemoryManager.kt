@@ -1,25 +1,44 @@
 package dev.mate.assistant
 
 import dev.mate.commands.*
+import dev.mate.tools.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 
 /**
- * Auton 1.0 persistent learning & reasoning adapter.
- * Maintains a minimal RAM footprint by caching only bounded lessons and tracking error avoidance.
+ * Auton 2.0 persistent learning, ToolRegistry host, and hybrid reasoning adapter.
+ * Coordinates local SLM lifecycle, idle/trim memory eviction, and AutonLesson persistence.
  */
 internal class AutonMemoryManager(private val app: MateApp) {
     private val dao get() = app.tasksStore.tasks()
+    val toolRegistry = ToolRegistry()
+    val slmProvider = OnDeviceSlmProvider(app)
+    val llmEngine = LocalLlmEngine(primaryProvider = slmProvider)
+    val reasonerV2 = AutonReasonerV2(toolRegistry, llmEngine)
+
+    val executionState: StateFlow<AutonExecutionState> get() = reasonerV2.executionState
     val lastThought = MutableStateFlow<AutonThought?>(null)
     val stateLabel = MutableStateFlow("Ready")
 
     fun finishThinking() {
+        llmEngine.unloadIfIdle()
         if (stateLabel.value == "Thinking…") stateLabel.value = "Ready"
+        reasonerV2.resetToIdle()
+    }
+
+    fun onTrimMemory(level: Int) {
+        if (slmProvider.onTrimMemory(level)) {
+            llmEngine.evictOnMemoryPressure()
+        }
     }
 
     @Volatile private var pendingUnknownPhrase: String? = null
     @Volatile private var pendingUnknownAt: Long = 0L
 
-    suspend fun plan(raw: String, currentPkg: String, memory: SessionMemory): AutonPlan {
+    suspend fun plan(raw: String, currentPkg: String, memory: SessionMemory): AutonV2Plan {
         stateLabel.value = "Thinking…"
         val prefs = app.preferences
         val lessons = if (prefs.privacyMode) emptyList() else dao.recentLessons().map {
@@ -35,7 +54,7 @@ internal class AutonMemoryManager(private val app: MateApp) {
                 updatedAt = it.updatedAt
             )
         }
-        val plan = AutonReasoner.plan(
+        val plan = reasonerV2.plan(
             raw = raw,
             currentPkg = currentPkg,
             memory = memory,
@@ -46,6 +65,31 @@ internal class AutonMemoryManager(private val app: MateApp) {
         )
         lastThought.value = plan.thought
         return plan
+    }
+
+    suspend fun executePlan(
+        plan: AutonV2Plan,
+        ctx: ToolExecutionContext,
+        memory: SessionMemory
+    ): AutonV2Outcome {
+        return reasonerV2.executePlan(plan, ctx) {
+            val battery = runCatching { CommandRunner(app).readBattery() }.getOrNull()
+            val memorySnippets = if (ctx.privacyMode) emptyList() else buildList {
+                memory.lastApp?.let { add("Recent app: $it") }
+                memory.lastContact?.let { add("Recent contact: $it") }
+                memory.lastQuery?.let { add("Recent query: $it") }
+            }
+            DeviceStateSnapshot(
+                activePackage = ctx.currentPackage,
+                batteryPercent = battery?.percent,
+                isCharging = battery?.charging,
+                localTimeText = LocalTime.now().format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)),
+                isLocked = ctx.isDeviceLocked,
+                privacyMode = ctx.privacyMode,
+                memorySnippets = memorySnippets,
+                availableTools = toolRegistry.search(plan.resolvedInput, maxResults = 10, allowNetwork = ctx.allowNetwork)
+            )
+        }
     }
 
     suspend fun learnOutcome(
@@ -130,7 +174,7 @@ internal class AutonMemoryManager(private val app: MateApp) {
                 pendingUnknownPhrase = norm
                 pendingUnknownAt = now
             }
-            // Record failure lesson so Auton 1.0 adapts next time
+            // Record failure lesson so Auton 2.0 adapts next time
             val iKey = AutonReasoner.intentKey(command)
             val reason = replyText.take(120)
             val existing = dao.findLesson(AutonReasoner.KIND_STRATEGY_AVOID, iKey, contextPkg)

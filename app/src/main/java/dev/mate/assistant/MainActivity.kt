@@ -63,10 +63,10 @@ class MainActivity : ComponentActivity() {
                     Crossfade(splash, animationSpec = tween(280), label = "Mate launch") { showing ->
                     if (showing) MateAnimatedSplashScreen { splash = false }
                     else if (welcomed) MateScreen() else Column(Modifier.padding(28.dp), verticalArrangement = Arrangement.Center) {
-                        Text("MATE  /  AUTON 1.0", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("MATE  /  AUTON 2.0", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                         Text("Meet Mate", style = MaterialTheme.typography.displayMedium)
                         Spacer(Modifier.height(16.dp))
-                        Text("Private on-device reasoning, scheduled command chains, and call/message protection powered by Auton 1.0.")
+                        Text("Private on-device reasoning, capability-first tools, and call/message protection powered by Auton 2.0.")
                         Spacer(Modifier.height(24.dp))
                         Button(onClick = { preferences.edit().putBoolean("seen", true).apply(); welcomed = true }) { Text("Start chatting") }
                     }
@@ -95,6 +95,7 @@ private fun MateScreen(model: MateModel = viewModel()) {
     val lessonsList by app.tasksStore.tasks().observeLessons().collectAsState(emptyList())
     val chainsList by app.tasksStore.tasks().observeScheduledChains().collectAsState(emptyList())
     val autonState by app.auton.stateLabel.collectAsState()
+    val execTelemetry by app.auton.executionState.collectAsState()
     LaunchedEffect(showPreferences) { if (showPreferences) { page = "Settings"; activity.showPreferences.value = false } }
     LaunchedEffect(pendingChain) {
         val cid = pendingChain ?: return@LaunchedEffect
@@ -174,7 +175,7 @@ private fun MateScreen(model: MateModel = viewModel()) {
                     shape = RoundedCornerShape(50)
                 ) {
                     Text(
-                        "Auton 1.0 · $autonState",
+                        "Auton 2.0 · ${if (execTelemetry !is dev.mate.tools.AutonExecutionState.Idle) execTelemetry.shortLabel() else autonState}",
                         Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
@@ -199,7 +200,7 @@ private fun MateScreen(model: MateModel = viewModel()) {
                         "Schedule" -> "Schedule"
                         "Banned" -> "Banned People"
                         "More" -> "Workspace"
-                        "Memory" -> "Auton 1.0 Memory"
+                        "Memory" -> "Auton 2.0 Memory"
                         "Chats" -> "Saved Chats"
                         "Activity" -> "Activity Log"
                         "Explorer" -> "Screen Explorer"
@@ -235,7 +236,7 @@ private fun MateScreen(model: MateModel = viewModel()) {
                 )
                 "More" -> LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
                     item {
-                        MoreTile("Auton 1.0 Memory, Notes & Routines", "${lessonsList.size} learned rules · Notes & reusable routines") { page = "Memory" }
+                        MoreTile("Auton 2.0 Memory, Notes & Routines", "${lessonsList.size} learned rules · Notes & reusable routines") { page = "Memory" }
                     }
                     item {
                         MoreTile("Saved Chats", "Search or switch between past conversations") { page = "Chats" }
@@ -286,7 +287,7 @@ private fun MateScreen(model: MateModel = viewModel()) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 12.dp)) {
                                 Text("Talk to Mate", style = MaterialTheme.typography.headlineSmall)
                                 Text(
-                                    "Powered by Auton 1.0 — learns from your commands, runs ordered chains, and manages schedules & banned callers.",
+                                    "Powered by Auton 2.0 — fast reflex routing, ReAct reasoning, and scheduled & banned caller protection.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -400,7 +401,7 @@ private fun AutonChatCard(
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(answer, style = MaterialTheme.typography.bodyMedium)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Auton 1.0", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    Text("Auton 2.0", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     TextButton(onClick = { expanded = !expanded }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
                         Text(if (expanded) "Hide thought" else "Reasoning", style = MaterialTheme.typography.labelSmall)
                     }

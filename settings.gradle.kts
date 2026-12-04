@@ -4,4 +4,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = "Mate"
-include(":app", ":engine:commands")
+include(":app", ":engine:commands", ":engine:tools")

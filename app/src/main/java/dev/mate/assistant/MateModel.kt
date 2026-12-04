@@ -81,6 +81,11 @@ class MateApp : Application() {
     }
     val store by lazy { Room.databaseBuilder(this, MateStore::class.java, "mate.db").addMigrations(MateStore.MIGRATION_1_2).build() }
     val tasksStore by lazy { Room.databaseBuilder(this, MateTasksStore::class.java, "mate_tasks.db").build() }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        auton.onTrimMemory(level)
+    }
 }
 
 class MateModel(app: Application) : AndroidViewModel(app) {

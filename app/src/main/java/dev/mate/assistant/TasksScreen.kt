@@ -261,17 +261,17 @@ internal fun AutonMemoryAndNotesScreen(
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         TextButton(onClick = onClose) { Text("‹  Back") }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("Auton 1.0 Memory (${lessons.size})", "Notes (${notes.size})", "Routines (${routines.size})").forEachIndexed { i, label ->
+            listOf("Auton 2.0 Memory (${lessons.size})", "Notes (${notes.size})", "Routines (${routines.size})").forEachIndexed { i, label ->
                 FilterChip(selected = section == i, onClick = { section = i }, label = { Text(label) })
             }
         }
         when (section) {
             0 -> {
                 if (lessons.isNotEmpty()) {
-                    TextButton(onClick = { scope.launch { dao.clearLessons() } }) { Text("Reset Auton 1.0 memory") }
+                    TextButton(onClick = { scope.launch { dao.clearLessons() } }) { Text("Reset Auton 2.0 memory") }
                 }
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (lessons.isEmpty()) item { Text("Auton 1.0 learns automatically whenever you correct commands or when it adapts after a failure.") }
+                    if (lessons.isEmpty()) item { Text("Auton 2.0 learns automatically whenever you correct commands or when it adapts after a failure.") }
                     items(lessons, key = { it.id }) { lesson ->
                         Card(Modifier.fillMaxWidth()) {
                             Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
