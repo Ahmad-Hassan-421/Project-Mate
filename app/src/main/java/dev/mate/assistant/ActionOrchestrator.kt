@@ -27,7 +27,6 @@ class ActionOrchestrator(private val app: MateApp) {
     private val tasksExecutor by lazy { TasksExecutor(app) }
     private val deviceControl by lazy { DeviceControlExecutor(app) }
     private val bannedManager by lazy { BannedPeopleManager(app) }
-    private val cloudGateway by lazy { OfflineCloudGateway(app) }
     internal val subagentRegistry = SubagentRegistry()
     private val dagStore by lazy { RoomDagStoreAdapter(app) }
     internal val dagEngine by lazy {
@@ -94,6 +93,7 @@ class ActionOrchestrator(private val app: MateApp) {
                     bannedManager = bannedManager
                 )
                 MateSubagents.registerAll(app, subagentRegistry, app.auton.toolRegistry)
+                app.network.connectors.registerBuiltInNetworkTools()
                 toolsRegistered = true
             }
         }
@@ -584,14 +584,6 @@ class ActionOrchestrator(private val app: MateApp) {
         thread: String
     ): Reply {
         ensureToolsRegistered()
-        val planCommand = plan.command
-        if (planCommand is AgentCommand.CloudQuery) {
-            // Try local ReAct first; if heuristic cannot satisfy locally, preserve OfflineCloudGateway explanation
-            val ctx = buildToolContext(context, id, fromVoice, thread)
-            val outcome = app.auton.executePlan(plan, ctx, memory)
-            if (outcome.success) return Reply(outcome.output, true)
-            return Reply(cloudGateway.ask(planCommand.prompt, emptyList()).answer ?: outcome.output, false)
-        }
         val ctx = buildToolContext(context, id, fromVoice, thread)
         val outcome = app.auton.executePlan(plan, ctx, memory)
         outcome.trace.forEach { step ->
@@ -606,6 +598,12 @@ class ActionOrchestrator(private val app: MateApp) {
                     )
                 )
             }
+        }
+        if (plan.command is AgentCommand.CloudQuery && !outcome.success && !ctx.allowNetwork) {
+            return Reply(
+                "Network access is disabled (${app.network.statusBadge()}). Enable Local LAN or Allowlisted Connectors in Settings, or say “tell me …” to use Gemini on your phone.",
+                false
+            )
         }
         return Reply(outcome.output, outcome.success, outcome.dispatched)
     }
@@ -622,7 +620,7 @@ class ActionOrchestrator(private val app: MateApp) {
             fromVoice = fromVoice,
             recentApp = if (runningScheduled) null else memory.recentApp(System.currentTimeMillis()),
             scheduledRunId = id.takeIf { runningScheduled },
-            allowNetwork = false,
+            allowNetwork = app.network.isNetworkEnabled(),
             extras = mapOf("androidContext" to context, "requestCreatedAt" to createdAt)
         )
     }

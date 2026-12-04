@@ -39,6 +39,11 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
     var notice by remember { mutableStateOf("") }
     var ruleToolDraft by remember { mutableStateOf("comms.whatsapp") }
     var ruleScopeDraft by remember { mutableStateOf("") }
+    var hostDraft by remember { mutableStateOf("") }
+    var llmUrlDraft by remember(prefRevision) { mutableStateOf(prefs.remoteLlmEndpoint) }
+    var llmModelDraft by remember(prefRevision) { mutableStateOf(prefs.remoteLlmModel) }
+    var mcpUrlDraft by remember { mutableStateOf("") }
+    var mcpStatus by remember { mutableStateOf("") }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TextButton(onClick = onClose) { Text("‹  Back to chat") }
         SettingsGroup("Voice & listening") {
@@ -167,6 +172,51 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
                 Text(if (MateNotificationListener.active != null) "Notification reader · Connected" else "Notification reader · Enable in Android settings")
             }
             TextButton(enabled = MateControls.active != null, onClick = { MateControls.active?.disableSelf() }) { Text("Disable screen controls") }
+        }
+        SettingsGroup("Zero-Trust Network & Connectors") {
+            Choice(
+                "Network Mode",
+                prefs.networkMode,
+                listOf(
+                    "OFFLINE_ONLY" to "Offline Only (Default)",
+                    "LOCAL_LAN_ONLY" to "Local LAN Only (Private IP / localhost)",
+                    "ALLOWLISTED_CONNECTORS" to "Allowlisted Connectors"
+                ),
+                enabled = !privacyOn
+            ) { prefs.networkMode = it }
+            if (privacyOn) {
+                Text("Privacy Mode unconditionally blocks all outbound network requests.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(hostDraft, { hostDraft = it.take(120) }, label = { Text("Allowlist host") }, modifier = Modifier.weight(1f), singleLine = true)
+                Button(enabled = hostDraft.isNotBlank(), onClick = {
+                    app.network.addAllowlistedHost(hostDraft)
+                    hostDraft = ""
+                }) { Text("Add") }
+            }
+            val hosts = remember(prefRevision) { app.network.allowlistedHosts().toList() }
+            hosts.forEach { h ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(h, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { app.network.removeAllowlistedHost(h) }) { Text("Remove") }
+                }
+            }
+            OutlinedTextField(llmUrlDraft, { llmUrlDraft = it.take(200); prefs.remoteLlmEndpoint = it.trim() }, label = { Text("LAN / OpenAI-compat LLM URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            OutlinedTextField(llmModelDraft, { llmModelDraft = it.take(80); prefs.remoteLlmModel = it.trim() }, label = { Text("Remote model name") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(mcpUrlDraft, { mcpUrlDraft = it.take(200) }, label = { Text("MCP server URL") }, modifier = Modifier.weight(1f), singleLine = true)
+                Button(enabled = mcpUrlDraft.isNotBlank() && !privacyOn, onClick = {
+                    val url = mcpUrlDraft.trim()
+                    scope.launch {
+                        val res = app.network.connectors.connectMcpServer("custom", url)
+                        mcpStatus = res.fold(
+                            onSuccess = { "Connected MCP (${it.size} tools)" },
+                            onFailure = { it.message ?: "MCP connection failed" }
+                        )
+                    }
+                }) { Text("Connect") }
+            }
+            if (mcpStatus.isNotBlank()) Text(mcpStatus, style = MaterialTheme.typography.bodySmall)
         }
         SettingsGroup("General") {
             OutlinedButton(onClick = onFeatures, modifier = Modifier.fillMaxWidth()) { Text("Features") }

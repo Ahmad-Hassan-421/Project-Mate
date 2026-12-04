@@ -16,8 +16,12 @@ internal class AutonMemoryManager(private val app: MateApp) {
     private val dao get() = app.tasksStore.tasks()
     val toolRegistry = ToolRegistry()
     val slmProvider = OnDeviceSlmProvider(app)
-    val llmEngine = LocalLlmEngine(primaryProvider = slmProvider)
-    val reasonerV2 = AutonReasonerV2(toolRegistry, llmEngine)
+    val llmEngine by lazy {
+        LocalLlmEngine(
+            primaryProvider = ChainedLlmProvider(listOf(app.network.remoteLlmProvider, slmProvider))
+        )
+    }
+    val reasonerV2 by lazy { AutonReasonerV2(toolRegistry, llmEngine) }
 
     val executionState: StateFlow<AutonExecutionState> get() = reasonerV2.executionState
     val lastThought = MutableStateFlow<AutonThought?>(null)

@@ -52,6 +52,7 @@ class MateApp : Application() {
     internal val autonomy by lazy { AutonomyManager(this) }
     internal val triggerBus by lazy { ContextTriggerBus(this) }
     internal val missions by lazy { MissionManager(this) }
+    internal val network by lazy { NetworkManager(this) }
     val orchestrator by lazy { ActionOrchestrator(this) }
     internal val reader by lazy { ContinuousScreenReader(this) }
     val speaker by lazy { MateSpeaker(this) }

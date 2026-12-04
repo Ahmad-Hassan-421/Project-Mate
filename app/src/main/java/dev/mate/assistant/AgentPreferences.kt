@@ -53,6 +53,24 @@ class AgentPreferences(context: Context) {
     var maxProactiveNudgesPerHour: Int
         get() = store.getInt("maxProactiveNudgesPerHour", 3).coerceIn(1, 12)
         set(value) { store.edit().putInt("maxProactiveNudgesPerHour", value.coerceIn(1, 12)).apply(); notifyChanged() }
+    var networkMode: String
+        get() = store.getString("networkMode", "OFFLINE_ONLY") ?: "OFFLINE_ONLY"
+        set(value) { store.edit().putString("networkMode", value).apply(); notifyChanged() }
+    var allowlistedHostsRaw: String
+        get() = store.getString("allowlistedHosts", "").orEmpty()
+        set(value) { store.edit().putString("allowlistedHosts", value).apply(); notifyChanged() }
+    var remoteLlmEndpoint: String
+        get() = store.getString("remoteLlmEndpoint", "").orEmpty()
+        set(value) { store.edit().putString("remoteLlmEndpoint", value).apply(); notifyChanged() }
+    var remoteLlmModel: String
+        get() = store.getString("remoteLlmModel", "llama3.2") ?: "llama3.2"
+        set(value) { store.edit().putString("remoteLlmModel", value).apply(); notifyChanged() }
+    var remoteLlmApiKey: String
+        get() = store.getString("remoteLlmApiKey", "").orEmpty()
+        set(value) { store.edit().putString("remoteLlmApiKey", value).apply(); notifyChanged() }
+    var mcpServersRaw: String
+        get() = store.getString("mcpServersRaw", "").orEmpty()
+        set(value) { store.edit().putString("mcpServersRaw", value).apply(); notifyChanged() }
     var defaultMessagingApp: String
         get() = store.getString("defaultMessagingApp", dev.mate.commands.CommunicationPolicy.whatsappPackage).orEmpty()
         set(value) { store.edit().putString("defaultMessagingApp", value).apply(); notifyChanged() }
