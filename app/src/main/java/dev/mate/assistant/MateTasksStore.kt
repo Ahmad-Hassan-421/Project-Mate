@@ -396,7 +396,7 @@ interface TasksDao {
     @Query("DELETE FROM banned_call_records")
     suspend fun clearBannedCallRecords()
 
-    // Auton 1.0 Self-Learning Lessons
+    // Auton Self-Learning Lessons
     @Query("SELECT * FROM auton_lessons ORDER BY updatedAt DESC LIMIT 200")
     fun observeLessons(): Flow<List<AutonLessonEntity>>
 

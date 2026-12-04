@@ -10,8 +10,8 @@ android {
         applicationId = "dev.mate.assistant"
         minSdk = 26
         targetSdk = 34
-        versionCode = 23
-        versionName = "0.9.6"
+        versionCode = 30
+        versionName = "2.0.0"
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
     }
     // With AGP 8.2, let Android extract native libraries on 16 KB page-size devices.

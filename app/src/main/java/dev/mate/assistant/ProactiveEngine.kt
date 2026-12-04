@@ -157,6 +157,7 @@ internal class ContextTriggerBus(private val app: MateApp) {
         )
         app.missions.refreshSuggestions(nowMs)
         app.autonomy.expireTimedOutApprovals(nowMs)
+        app.resources.enforceDiscipline()
     }
 
     fun emit(event: ContextTriggerEvent) {

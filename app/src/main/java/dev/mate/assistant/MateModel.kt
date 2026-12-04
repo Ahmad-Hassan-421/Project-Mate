@@ -53,6 +53,8 @@ class MateApp : Application() {
     internal val triggerBus by lazy { ContextTriggerBus(this) }
     internal val missions by lazy { MissionManager(this) }
     internal val network by lazy { NetworkManager(this) }
+    internal val resources by lazy { ResourceGovernor(this) }
+    internal val v3Seams by lazy { dev.mate.sync.V3ExpansionBindings() }
     val orchestrator by lazy { ActionOrchestrator(this) }
     internal val reader by lazy { ContinuousScreenReader(this) }
     val speaker by lazy { MateSpeaker(this) }
@@ -79,6 +81,7 @@ class MateApp : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         auton.onTrimMemory(level)
+        resources.enforceDiscipline(level)
     }
 }
 

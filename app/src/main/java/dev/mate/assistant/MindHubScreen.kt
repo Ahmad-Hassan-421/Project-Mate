@@ -213,12 +213,14 @@ internal fun MindHubScreen(
                 else -> {
                     val netBadge = remember(prefRevision) { app.network.statusBadge() }
                     val slmStatus = remember(prefRevision) { app.auton.slmProvider.statusSummary() }
+                    val resHealth = remember(prefRevision) { app.resources.healthSummary() }
                     val toolCount = app.auton.toolRegistry.all().size
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         item {
                             Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text("Runtime & Model Health", style = MaterialTheme.typography.titleSmall, color = MateCyan)
+                                    Text("Device: $resHealth", style = MaterialTheme.typography.bodySmall)
                                     Text("Network Gate: $netBadge", style = MaterialTheme.typography.bodySmall)
                                     Text("Local SLM: $slmStatus", style = MaterialTheme.typography.bodySmall)
                                     Text("Registered Capabilities: $toolCount tools · Trust Rules: ${trustRules.size}", style = MaterialTheme.typography.bodySmall)

@@ -15,6 +15,7 @@ import dev.mate.commands.Reply
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -58,6 +59,11 @@ class MateNotificationListener : NotificationListenerService() {
     override fun onListenerDisconnected() {
         if (active === this) active = null
         clear()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scope.cancel()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
