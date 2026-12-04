@@ -1,0 +1,209 @@
+package dev.mate.assistant
+
+import android.provider.Settings
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import dev.mate.proactive.MissionSuggestion
+import dev.mate.tools.AutonExecutionState
+
+internal val MateCyan = Color(0xFF71DBED)
+internal val MateMint = Color(0xFF5CE1A8)
+internal val MateAmber = Color(0xFFF5B74C)
+internal val MateCoral = Color(0xFFFF6B6B)
+internal val MateSlate = Color(0xFF101A2B)
+internal val MateSurfaceHigh = Color(0xFF19273C)
+
+/**
+ * Lightweight animated presence orb reflecting Mate's live Auton 2.0, listening,
+ * approval, and proactive state without stressing low-end mobile GPUs.
+ */
+@Composable
+internal fun MatePresenceOrb(
+    executionState: AutonExecutionState,
+    listening: Boolean,
+    pendingApprovals: Int,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val reducedMotion = remember(context) {
+        Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    }
+
+    val targetColor = when {
+        pendingApprovals > 0 -> MateAmber
+        listening -> MateMint
+        executionState is AutonExecutionState.Thinking || executionState is AutonExecutionState.ExecutingTool -> MateCyan
+        executionState is AutonExecutionState.WaitingUnlock -> MateAmber
+        executionState is AutonExecutionState.Failed -> MateCoral
+        else -> MateCyan.copy(alpha = 0.82f)
+    }
+
+    val pulse = if (reducedMotion) {
+        1f
+    } else {
+        val transition = rememberInfiniteTransition(label = "mate_orb")
+        val duration = when {
+            listening || executionState is AutonExecutionState.Thinking -> 900
+            pendingApprovals > 0 -> 1300
+            else -> 2400
+        }
+        val anim by transition.animateFloat(
+            initialValue = 0.78f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(duration, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "orb_pulse"
+        )
+        anim
+    }
+
+    val statusText = when {
+        pendingApprovals > 0 -> "Awaiting approval ($pendingApprovals)"
+        listening -> "Listening"
+        executionState !is AutonExecutionState.Idle -> executionState.shortLabel()
+        else -> "Ready"
+    }
+
+    Row(
+        modifier = modifier
+            .testTag("mate_presence_orb")
+            .semantics { contentDescription = "Mate presence: $statusText" },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Canvas(modifier = Modifier.size(26.dp)) {
+            val radius = (size.minDimension / 2f) * pulse
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(targetColor, targetColor.copy(alpha = 0.18f), Color.Transparent)
+                ),
+                radius = radius
+            )
+            drawCircle(color = targetColor, radius = radius * 0.48f)
+        }
+        Column {
+            Text("MATE · Auton 2.0", style = MaterialTheme.typography.labelSmall, color = targetColor)
+            Text(statusText, style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
+@Composable
+internal fun BriefingPulseCard(
+    briefing: PulseBriefingEntity,
+    onDismiss: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().testTag("briefing_card_${briefing.id}"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MateSurfaceHigh)
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(briefing.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = MateCyan)
+                TextButton(onClick = onDismiss, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                    Text("Dismiss")
+                }
+            }
+            Text(briefing.body, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+internal fun InlineApprovalCard(
+    request: ApprovalRequestEntity,
+    onApproveOnce: () -> Unit,
+    onAlwaysAllow: () -> Unit,
+    onReject: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().testTag("approval_card_${request.id}"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MateAmber.copy(alpha = 0.14f))
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(color = MateAmber.copy(alpha = 0.28f), shape = RoundedCornerShape(50)) {
+                    Text(
+                        "Tier ${request.riskTier}",
+                        Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MateAmber
+                    )
+                }
+                Text(request.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            }
+            Text(request.summary, style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onApproveOnce,
+                    modifier = Modifier.testTag("approval_once_${request.id}"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) { Text("Approve Once") }
+                if (request.riskTier != "T3") {
+                    OutlinedButton(
+                        onClick = onAlwaysAllow,
+                        modifier = Modifier.testTag("approval_rule_${request.id}"),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) { Text("Always Allow") }
+                }
+                TextButton(
+                    onClick = onReject,
+                    modifier = Modifier.testTag("approval_reject_${request.id}"),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) { Text("Reject", color = MateCoral) }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ProactiveSuggestionCard(
+    suggestion: MissionSuggestion,
+    onAccept: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().testTag("suggestion_card_${suggestion.id}"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MateMint.copy(alpha = 0.12f))
+    ) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Turn this into a standing mission?", style = MaterialTheme.typography.labelMedium, color = MateMint)
+                Text("${suggestion.title} (${suggestion.occurrences}×)", style = MaterialTheme.typography.bodySmall)
+            }
+            FilledTonalButton(onClick = onAccept) { Text("Activate") }
+        }
+    }
+}
+
+@Composable
+internal fun DagProgressBanner(graphs: List<TaskGraphEntity>) {
+    val active = graphs.firstOrNull { it.status in setOf("RUNNING", "PAUSED_UNLOCK", "AWAITING_APPROVAL") } ?: return
+    Surface(
+        color = MateCyan.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().testTag("dag_progress_banner")
+    ) {
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Workflow: ${active.title}", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MateCyan)
+            Text(active.status.replace('_', ' '), style = MaterialTheme.typography.labelSmall)
+        }
+    }
+}
