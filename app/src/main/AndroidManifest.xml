@@ -66,5 +66,10 @@
                 <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
+        <receiver android:name=".ApprovalActionReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="dev.mate.assistant.APPROVAL_RESOLVE" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

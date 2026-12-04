@@ -47,10 +47,11 @@ class RoomMigrationAndMemoryJvmTest {
                 stmt.execute("INSERT INTO auton_lessons (kind, patternKey, contextPkg, resolution, failureReason, failCount, successCount, updatedAt) VALUES ('PHRASE_FIX', 'check juice', '', 'check battery', '', 0, 2, 100)")
             }
 
-            // Execute Room Migration(1, 2) and Migration(2, 3)
+            // Execute Room Migrations 1 -> 2 -> 3 -> 4
             val proxy = jdbcProxy(conn)
             MateTasksStore.MIGRATION_1_2.migrate(proxy)
             MateTasksStore.MIGRATION_2_3.migrate(proxy)
+            MateTasksStore.MIGRATION_3_4.migrate(proxy)
 
             // Assert zero data loss on all v1 tables
             conn.createStatement().use { stmt ->
@@ -76,7 +77,7 @@ class RoomMigrationAndMemoryJvmTest {
                     assertTrue(rs.next()); assertEquals("check juice", rs.getString(1))
                 }
 
-                // Verify new v2 and v3 tables accept inserts and queries
+                // Verify v2, v3, and v4 tables accept inserts and queries
                 stmt.execute(
                     "INSERT INTO memory_chunks (uuid, type, content, embedding, importanceScore, createdAt, updatedAt, lastAccessedAt, accessCount, originDeviceId, privacyRedacted) " +
                         "VALUES ('u-1', 'NOTE', 'Gate code 4412', X'0000803F', 0.9, 100, 100, 100, 1, 'android-test', 0)"
@@ -97,11 +98,26 @@ class RoomMigrationAndMemoryJvmTest {
                     "INSERT INTO task_nodes (graphId, nodeId, nodeType, title, dependsOnJson, toolOrSubagentId, inputTemplateJson, conditionExpr, trueBranchJson, falseBranchJson, status, retryCount, maxRetries, retryDelayMs, requiresForegroundUi, outputPayloadJson, errorDetail, updatedAt) " +
                         "VALUES ('g-1', 'n1', 'TOOL_CALL', 'Time', '[]', 'facts.device_info', '{}', '', '[]', '[]', 'PENDING', 0, 0, 250, 0, '', '', 100)"
                 )
+                stmt.execute(
+                    "INSERT INTO trust_rules (uuid, toolId, scopePattern, maxRiskTier, enabled, expiresAtMs, createdAt, updatedAt, originDeviceId) " +
+                        "VALUES ('tr-1', 'comms.whatsapp', 'recipient:Mama G', 'T2', 1, 0, 100, 100, 'android-test')"
+                )
+                stmt.execute(
+                    "INSERT INTO approval_requests (uuid, graphId, nodeId, toolId, riskTier, title, summary, paramsJson, scopeSuggestion, status, createdAt, expiresAtMs, resolvedAt, originDeviceId) " +
+                        "VALUES ('ap-1', 'g-1', 'n1', 'comms.whatsapp', 'T2', 'Send message', 'Msg Mama', '{}', '*', 'PENDING', 100, 900100, 0, 'android-test')"
+                )
+                stmt.execute(
+                    "INSERT INTO audit_events (uuid, toolId, actionSummary, riskTier, policyDecision, outcomeStatus, undoPayloadJson, undone, createdAt, updatedAt, originDeviceId) " +
+                        "VALUES ('au-1', 'tasks.note', 'Saved note', 'T1', 'AUTO_ALLOW', 'Completed', '{}', 0, 100, 100, 'android-test')"
+                )
                 stmt.executeQuery("SELECT COUNT(*) FROM memory_chunks").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM entity_nodes").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM commitments").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM task_graphs").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM task_nodes").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
+                stmt.executeQuery("SELECT COUNT(*) FROM trust_rules").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
+                stmt.executeQuery("SELECT COUNT(*) FROM approval_requests").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
+                stmt.executeQuery("SELECT COUNT(*) FROM audit_events").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
             }
         }
     }

@@ -198,6 +198,64 @@ data class TaskNodeEntity(
     val updatedAt: Long = System.currentTimeMillis()
 )
 
+@Entity(
+    tableName = "trust_rules",
+    indices = [Index(value = ["uuid"], unique = true), Index(value = ["toolId", "enabled"])]
+)
+data class TrustRuleEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uuid: String,
+    val toolId: String,
+    val scopePattern: String = "*",
+    val maxRiskTier: String = "T2",
+    val enabled: Boolean = true,
+    val expiresAtMs: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val originDeviceId: String = ""
+)
+
+@Entity(
+    tableName = "approval_requests",
+    indices = [Index(value = ["uuid"], unique = true), Index(value = ["status", "expiresAtMs"]), Index(value = ["graphId"])]
+)
+data class ApprovalRequestEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uuid: String,
+    val graphId: String = "",
+    val nodeId: String = "",
+    val toolId: String,
+    val riskTier: String,
+    val title: String,
+    val summary: String,
+    val paramsJson: String = "{}",
+    val scopeSuggestion: String = "*",
+    val status: String = "PENDING", // PENDING | APPROVED_ONCE | APPROVED_RULE | REJECTED | EXPIRED
+    val createdAt: Long = System.currentTimeMillis(),
+    val expiresAtMs: Long = System.currentTimeMillis() + 15L * 60_000L,
+    val resolvedAt: Long = 0L,
+    val originDeviceId: String = ""
+)
+
+@Entity(
+    tableName = "audit_events",
+    indices = [Index(value = ["uuid"], unique = true), Index(value = ["createdAt"]), Index(value = ["toolId"])]
+)
+data class AuditEventEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uuid: String,
+    val toolId: String,
+    val actionSummary: String,
+    val riskTier: String,
+    val policyDecision: String,
+    val outcomeStatus: String,
+    val undoPayloadJson: String = "",
+    val undone: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val originDeviceId: String = ""
+)
+
 @Dao
 interface TasksDao {
     // Reminders
@@ -426,6 +484,58 @@ interface TasksDao {
 
     @Query("UPDATE task_graphs SET status = 'PAUSED_UNLOCK', summary = 'Interrupted by restart; ready to resume.', updatedAt = :updatedAt WHERE status = 'RUNNING'")
     suspend fun recoverInterruptedGraphs(updatedAt: Long = System.currentTimeMillis()): Int
+
+    // Phase 4: Trust Rules, Approval Queue, and Immutable Audit Ledger
+    @Query("SELECT * FROM trust_rules ORDER BY updatedAt DESC")
+    fun observeTrustRules(): Flow<List<TrustRuleEntity>>
+
+    @Query("SELECT * FROM trust_rules WHERE enabled = 1")
+    suspend fun activeTrustRules(): List<TrustRuleEntity>
+
+    @Query("SELECT * FROM trust_rules WHERE toolId = :toolId AND scopePattern = :scopePattern LIMIT 1")
+    suspend fun findTrustRule(toolId: String, scopePattern: String): TrustRuleEntity?
+
+    @Insert
+    suspend fun insertTrustRule(rule: TrustRuleEntity): Long
+
+    @Query("UPDATE trust_rules SET enabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setTrustRuleEnabled(id: Long, enabled: Boolean, updatedAt: Long)
+
+    @Query("DELETE FROM trust_rules WHERE id = :id")
+    suspend fun deleteTrustRule(id: Long)
+
+    @Query("SELECT * FROM approval_requests ORDER BY CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END ASC, createdAt DESC LIMIT 50")
+    fun observeApprovals(): Flow<List<ApprovalRequestEntity>>
+
+    @Query("SELECT * FROM approval_requests WHERE status = 'PENDING' ORDER BY createdAt ASC")
+    suspend fun pendingApprovals(): List<ApprovalRequestEntity>
+
+    @Query("SELECT * FROM approval_requests WHERE id = :id LIMIT 1")
+    suspend fun findApproval(id: Long): ApprovalRequestEntity?
+
+    @Query("SELECT * FROM approval_requests WHERE status = 'PENDING' AND expiresAtMs <= :nowMs")
+    suspend fun expiredApprovals(nowMs: Long): List<ApprovalRequestEntity>
+
+    @Insert
+    suspend fun insertApproval(req: ApprovalRequestEntity): Long
+
+    @Query("UPDATE approval_requests SET status = :status, resolvedAt = :resolvedAt WHERE id = :id")
+    suspend fun resolveApprovalStatus(id: Long, status: String, resolvedAt: Long)
+
+    @Query("SELECT * FROM audit_events ORDER BY createdAt DESC LIMIT 150")
+    fun observeAuditEvents(): Flow<List<AuditEventEntity>>
+
+    @Query("SELECT * FROM audit_events WHERE id = :id LIMIT 1")
+    suspend fun findAuditEvent(id: Long): AuditEventEntity?
+
+    @Query("SELECT * FROM audit_events WHERE undone = 0 AND undoPayloadJson != '' ORDER BY createdAt DESC LIMIT 1")
+    suspend fun latestReversibleAudit(): AuditEventEntity?
+
+    @Insert
+    suspend fun insertAuditEvent(event: AuditEventEntity): Long
+
+    @Query("UPDATE audit_events SET undone = 1, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun markAuditUndone(id: Long, updatedAt: Long)
 }
 
 @Database(
@@ -441,9 +551,12 @@ interface TasksDao {
         EntityNodeEntity::class,
         CommitmentEntity::class,
         TaskGraphEntity::class,
-        TaskNodeEntity::class
+        TaskNodeEntity::class,
+        TrustRuleEntity::class,
+        ApprovalRequestEntity::class,
+        AuditEventEntity::class
     ],
-    version = 3
+    version = 4
 )
 abstract class MateTasksStore : RoomDatabase() {
     abstract fun tasks(): TasksDao
@@ -561,6 +674,76 @@ abstract class MateTasksStore : RoomDatabase() {
                 )
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_task_nodes_graphId_nodeId` ON `task_nodes` (`graphId`, `nodeId`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_task_nodes_status` ON `task_nodes` (`status`)")
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `trust_rules` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `uuid` TEXT NOT NULL,
+                        `toolId` TEXT NOT NULL,
+                        `scopePattern` TEXT NOT NULL,
+                        `maxRiskTier` TEXT NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `expiresAtMs` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `originDeviceId` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_trust_rules_uuid` ON `trust_rules` (`uuid`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_trust_rules_toolId_enabled` ON `trust_rules` (`toolId`, `enabled`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `approval_requests` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `uuid` TEXT NOT NULL,
+                        `graphId` TEXT NOT NULL,
+                        `nodeId` TEXT NOT NULL,
+                        `toolId` TEXT NOT NULL,
+                        `riskTier` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `paramsJson` TEXT NOT NULL,
+                        `scopeSuggestion` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `expiresAtMs` INTEGER NOT NULL,
+                        `resolvedAt` INTEGER NOT NULL,
+                        `originDeviceId` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_approval_requests_uuid` ON `approval_requests` (`uuid`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_approval_requests_status_expiresAtMs` ON `approval_requests` (`status`, `expiresAtMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_approval_requests_graphId` ON `approval_requests` (`graphId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `audit_events` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `uuid` TEXT NOT NULL,
+                        `toolId` TEXT NOT NULL,
+                        `actionSummary` TEXT NOT NULL,
+                        `riskTier` TEXT NOT NULL,
+                        `policyDecision` TEXT NOT NULL,
+                        `outcomeStatus` TEXT NOT NULL,
+                        `undoPayloadJson` TEXT NOT NULL,
+                        `undone` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `originDeviceId` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_audit_events_uuid` ON `audit_events` (`uuid`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_audit_events_createdAt` ON `audit_events` (`createdAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_audit_events_toolId` ON `audit_events` (`toolId`)")
             }
         }
     }

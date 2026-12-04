@@ -33,9 +33,17 @@ class AgentPreferences(context: Context) {
     var privacyMode: Boolean
         get() = store.getBoolean("privacyMode", false)
         set(value) { store.edit().putBoolean("privacyMode", value).apply(); notifyChanged() }
-    var fastCommunication: Boolean
-        get() = store.getBoolean("fastCommunication", false)
-        set(value) { store.edit().putBoolean("fastCommunication", value).apply(); notifyChanged() }
+    internal fun consumeLegacyFastCommunicationFlag(): Boolean {
+        val hadLegacy = store.getBoolean("fastCommunication", false)
+        if (hadLegacy) {
+            store.edit().remove("fastCommunication").apply()
+            notifyChanged()
+        }
+        return hadLegacy
+    }
+    var approvalTimeoutMinutes: Int
+        get() = store.getInt("approvalTimeoutMinutes", 15).coerceIn(1, 120)
+        set(value) { store.edit().putInt("approvalTimeoutMinutes", value.coerceIn(1, 120)).apply(); notifyChanged() }
     var defaultMessagingApp: String
         get() = store.getString("defaultMessagingApp", dev.mate.commands.CommunicationPolicy.whatsappPackage).orEmpty()
         set(value) { store.edit().putString("defaultMessagingApp", value).apply(); notifyChanged() }

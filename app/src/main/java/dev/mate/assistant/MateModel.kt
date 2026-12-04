@@ -62,6 +62,8 @@ class MateApp : Application() {
             store.exchanges().recover()
             tasksStore.tasks().upcomingReminders(started).forEach { ReminderScheduler.schedule(this@MateApp, it) }
             tasksStore.tasks().upcomingChains(started).forEach { ReminderScheduler.scheduleChain(this@MateApp, it) }
+            autonomy.migrateLegacyFastCommunication()
+            autonomy.expireTimedOutApprovals(started)
             ReminderScheduler.resumeDueChains(this@MateApp)
             orchestrator.resumePendingDagGraphs(this@MateApp)
             memoryEngine.scheduleBackgroundConsolidation()
@@ -75,6 +77,7 @@ class MateApp : Application() {
     val preferences by lazy { AgentPreferences(this) }
     internal val auton by lazy { AutonMemoryManager(this) }
     internal val memoryEngine by lazy { MemoryEngine(this) }
+    internal val autonomy by lazy { AutonomyManager(this) }
     val orchestrator by lazy { ActionOrchestrator(this) }
     internal val reader by lazy { ContinuousScreenReader(this) }
     val speaker by lazy { MateSpeaker(this) }
@@ -89,7 +92,7 @@ class MateApp : Application() {
     val store by lazy { Room.databaseBuilder(this, MateStore::class.java, "mate.db").addMigrations(MateStore.MIGRATION_1_2).build() }
     val tasksStore by lazy {
         Room.databaseBuilder(this, MateTasksStore::class.java, "mate_tasks.db")
-            .addMigrations(MateTasksStore.MIGRATION_1_2, MateTasksStore.MIGRATION_2_3)
+            .addMigrations(MateTasksStore.MIGRATION_1_2, MateTasksStore.MIGRATION_2_3, MateTasksStore.MIGRATION_3_4)
             .build()
     }
 

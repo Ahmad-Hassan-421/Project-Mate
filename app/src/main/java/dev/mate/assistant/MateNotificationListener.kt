@@ -226,9 +226,15 @@ class MateNotificationListener : NotificationListenerService() {
         val remoteInput = action.remoteInputs?.firstOrNull { it.allowFreeFormInput }
             ?: return Reply("That notification does not support quick reply.", false)
         val controls = MateControls.active
-        if (!app.preferences.fastCommunication) {
-            if (controls == null) return Reply("Enable Mate screen controls or fast communication to confirm replies.", false)
+        val eval = app.autonomy.evaluateTool(
+            toolId = "comms.notification_reply",
+            riskTier = dev.mate.tools.RiskTier.T2,
+            targetScope = "recipient:${chosen.sender}"
+        )
+        if (!eval.canAutoExecute) {
+            if (controls == null) return Reply("Enable Mate screen controls or add a trust rule to confirm replies.", false)
             if (!controls.confirm("Reply to ${chosen.sender}?\n\n$replyText", controls.currentPackage().orEmpty())) {
+                app.autonomy.recordAudit("comms.notification_reply", "Cancelled reply to ${chosen.sender}", "T2", "REJECTED", "Cancelled")
                 return Reply("Cancelled.", false)
             }
         }
@@ -237,8 +243,10 @@ class MateNotificationListener : NotificationListenerService() {
         RemoteInput.addResultsToIntent(action.remoteInputs, fillIn, results)
         return try {
             action.actionIntent.send(this, 0, fillIn)
+            app.autonomy.recordAudit("comms.notification_reply", "Replied to ${chosen.sender}", "T2", eval.decision.name, "Completed")
             Reply("Reply sent to ${chosen.sender}.")
         } catch (_: Exception) {
+            app.autonomy.recordAudit("comms.notification_reply", "Failed reply to ${chosen.sender}", "T2", eval.decision.name, "Failed")
             Reply("Could not send notification reply.", false)
         }
     }

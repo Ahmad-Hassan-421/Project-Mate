@@ -17,30 +17,28 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import dev.mate.commands.CommandRegistry
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     val app = context.applicationContext as MateApp
     val prefs = app.preferences
+    val dao = app.tasksStore.tasks()
     val voices by app.speaker.voices.collectAsState()
     val speaking by app.speaker.speaking.collectAsState()
     val stages by app.diagnostics.stages.collectAsState()
+    val trustRules by dao.observeTrustRules().collectAsState(emptyList())
+    val auditEvents by dao.observeAuditEvents().collectAsState(emptyList())
     val prefRevision by prefs.revision.collectAsState()
     val systemTts = prefs.ttsEngine == "system"
     val privacyOn = prefs.privacyMode
+    val scope = rememberCoroutineScope()
     var voice by remember(prefRevision) { mutableStateOf(prefs.voice) }
-    var consent by remember { mutableStateOf(false) }
-    var fast by remember(prefRevision) { mutableStateOf(prefs.fastCommunication) }
     var diagnostics by remember { mutableStateOf(app.diagnostics.enabled) }
     var notice by remember { mutableStateOf("") }
-    if (consent) AlertDialog(
-        onDismissRequest = { consent = false },
-        title = { Text("Enable fast communication?") },
-        text = { Text("Mate can press Send or start a WhatsApp voice call after an explicit command and exact recipient verification. A recognized voice command can trigger the action while the phone is unlocked. Turn this setting off to review each request.") },
-        confirmButton = { TextButton(onClick = { prefs.fastCommunication = true; fast = true; consent = false }) { Text("Enable") } },
-        dismissButton = { TextButton(onClick = { consent = false }) { Text("Cancel") } }
-    )
+    var ruleToolDraft by remember { mutableStateOf("comms.whatsapp") }
+    var ruleScopeDraft by remember { mutableStateOf("") }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TextButton(onClick = onClose) { Text("‹  Back to chat") }
         SettingsGroup("Voice & listening") {
@@ -87,16 +85,62 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
             if (voices.isEmpty()) Text("No matching installed voice is available.", style = MaterialTheme.typography.bodySmall)
             if (notice.isNotEmpty()) Text(notice, style = MaterialTheme.typography.bodySmall)
         }
-        SettingsGroup("Automation & security") {
-            PreferenceSwitch("Send Messages & Calls", fast, "Skip Mate’s extra review for exact, explicitly requested WhatsApp actions.") {
-                if (it) consent = true else { prefs.fastCommunication = false; fast = false }
-            }
+        SettingsGroup("Autonomy, Trust & Security") {
+            SettingSlider(
+                "Approval expiry timeout",
+                prefs.approvalTimeoutMinutes.toFloat(),
+                1f..60f,
+                11,
+                { "${it.toInt()} min" }
+            ) { prefs.approvalTimeoutMinutes = it.toInt() }
             SettingToggle("Privacy Mode", prefs.privacyMode, "Hide speech and screen previews and retain only task metadata for future history.") {
                 prefs.privacyMode = it
                 app.orchestrator.clearSensitiveState()
             }
             SettingToggle("Submit Google and Gemini questions", prefs.autoSubmit, "Turn off to review the prepared question and say Enter.") { prefs.autoSubmit = it }
             SettingToggle("Google browser fallback", prefs.browserFallback, "Use your browser if the Google app is unavailable.") { prefs.browserFallback = it }
+            Text("Scoped Trust Rules (T2)", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = ruleScopeDraft,
+                    onValueChange = { ruleScopeDraft = it.take(60) },
+                    label = { Text("Recipient or *") },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true
+                )
+                Button(onClick = {
+                    val scopeArg = ruleScopeDraft.trim().let { if (it.isBlank() || it == "*") "*" else "recipient:$it" }
+                    ruleScopeDraft = ""
+                    scope.launch { app.autonomy.grantTrustRule(ruleToolDraft, scopeArg) }
+                }) { Text("Allow T2") }
+            }
+            if (trustRules.isEmpty()) {
+                Text("No T2 trust rules granted. External messages & calls require approval.", style = MaterialTheme.typography.bodySmall)
+            } else {
+                trustRules.forEach { rule ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("${rule.toolId} · ${rule.scopePattern}", style = MaterialTheme.typography.bodySmall)
+                            Text("Tier ${rule.maxRiskTier} · ${if (rule.enabled) "Active" else "Paused"}", style = MaterialTheme.typography.labelSmall)
+                        }
+                        Switch(checked = rule.enabled, onCheckedChange = { on ->
+                            scope.launch { dao.setTrustRuleEnabled(rule.id, on, System.currentTimeMillis()) }
+                        })
+                        TextButton(onClick = { scope.launch { dao.deleteTrustRule(rule.id) } }) { Text("Revoke") }
+                    }
+                }
+            }
+            if (auditEvents.isNotEmpty()) {
+                Text("Recent Audit Ledger (${auditEvents.size})", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                auditEvents.take(5).forEach { ev ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("${ev.riskTier} · ${ev.actionSummary} (${ev.outcomeStatus})", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        if (!ev.undone && ev.undoPayloadJson.isNotBlank()) {
+                            TextButton(onClick = { scope.launch { app.autonomy.undoAuditEvent(ev.id) } }) { Text("Undo") }
+                        }
+                    }
+                }
+            }
         }
         SettingsGroup("Accessibility & display") {
             SettingToggle("Fuzzy control-name matching", prefs.fuzzyEnabled) { prefs.fuzzyEnabled = it }

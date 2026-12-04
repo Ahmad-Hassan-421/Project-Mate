@@ -71,7 +71,10 @@ class ActionOrchestrator(private val app: MateApp) {
         override suspend fun updatePhase(next: ExecutionState, message: String) = phase(next, message)
         override suspend fun handleUtilityCommand(command: AgentCommand.Utility): Reply = when (command.name) {
             "where" -> engine().service.explorer.where()
-            "undo" -> engine().service.contextualTasks.undo()
+            "undo" -> {
+                val uiUndo = runCatching { engine().service.contextualTasks.undo() }.getOrNull()
+                if (uiUndo != null && uiUndo.completed) uiUndo else app.autonomy.undoLastReversible()
+            }
             "bookmark" -> app.reader.savePosition()
             "resume" -> app.reader.resumePosition()
             else -> Reply("That assistant command is unavailable here.", false)
@@ -508,6 +511,16 @@ class ActionOrchestrator(private val app: MateApp) {
         return Reply(res.summary, res.status == DagGraphStatus.SUCCEEDED)
     }
 
+    internal suspend fun resolveDagApproval(graphId: String, nodeId: String, approved: Boolean): DagExecutionResult? {
+        ensureToolsRegistered()
+        val ctx = buildToolContext(app, graphId, false, "approval-resume")
+        return if (approved) {
+            dagEngine.resumeGraph(graphId, ctx, approvedNodeIds = setOf(nodeId)) { node -> prepareUiNode(node) }
+        } else {
+            dagEngine.resumeGraph(graphId, ctx, rejectedNodeIds = setOf(nodeId)) { node -> prepareUiNode(node) }
+        }
+    }
+
     internal suspend fun resumePendingDagGraphs(context: Context) {
         ensureToolsRegistered()
         val locked = app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
@@ -545,6 +558,20 @@ class ActionOrchestrator(private val app: MateApp) {
         )
         val ctx = buildToolContext(context, id, fromVoice, thread)
         val res = dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
+        if (res.awaitingApprovalNodeId != null) {
+            val pendingNode = dagStore.loadGraph(graph.graphId)?.nodes?.firstOrNull { it.id == res.awaitingApprovalNodeId }
+            if (pendingNode != null) {
+                app.autonomy.enqueueApproval(
+                    graphId = graph.graphId,
+                    nodeId = pendingNode.id,
+                    toolId = pendingNode.toolOrSubagentId,
+                    riskTier = RiskTier.T2,
+                    title = pendingNode.title,
+                    summary = res.summary,
+                    paramsJson = pendingNode.inputTemplateJson
+                )
+            }
+        }
         if (res.awaitingInput) pausedDagGraphId = graph.graphId
         return Reply(res.summary, res.status == DagGraphStatus.SUCCEEDED)
     }

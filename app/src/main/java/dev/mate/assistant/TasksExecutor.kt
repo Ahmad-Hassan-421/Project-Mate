@@ -4,6 +4,7 @@ import android.content.Context
 import dev.mate.commands.*
 import dev.mate.dag.DagBuilder
 import dev.mate.dag.DagValidator
+import dev.mate.tools.JsonCodec
 import java.time.ZoneId
 
 /** Executes local Reminders, Notes, and Routines against MateTasksStore. */
@@ -113,6 +114,21 @@ internal class TasksExecutor(private val app: MateApp) {
                     Reply("Marked reminder “${match.title}” as done.")
                 } else {
                     dao.deleteReminder(match.id)
+                    app.autonomy.recordAudit(
+                        toolId = "tasks.reminder",
+                        actionSummary = "Deleted reminder “${match.title}”",
+                        riskTier = "T1",
+                        policyDecision = "AUTO_ALLOW",
+                        outcomeStatus = "Completed",
+                        undoPayloadJson = JsonCodec.encode(
+                            mapOf(
+                                "undoKind" to "reminder_delete",
+                                "title" to match.title,
+                                "triggerAtMs" to match.triggerAtMs,
+                                "timeZone" to match.timeZone
+                            )
+                        )
+                    )
                     Reply("Deleted reminder “${match.title}”.")
                 }
             }
@@ -123,6 +139,14 @@ internal class TasksExecutor(private val app: MateApp) {
                 val triggerAt = ReminderScheduler.parseTimeSpec(command.timeSpec, System.currentTimeMillis(), zone)
                 val entity = ReminderEntity(title = title, triggerAtMs = triggerAt, timeZone = zone.id)
                 val id = dao.insertReminder(entity)
+                app.autonomy.recordAudit(
+                    toolId = "tasks.reminder",
+                    actionSummary = "Created reminder “$title”",
+                    riskTier = "T1",
+                    policyDecision = "AUTO_ALLOW",
+                    outcomeStatus = "Completed",
+                    undoPayloadJson = JsonCodec.encode(mapOf("undoKind" to "reminder_create", "reminderId" to id))
+                )
                 app.memoryEngine.trackCommitment(title = title, dueAtMs = triggerAt, sourceRef = "reminder:$id")
                 if (triggerAt > 0L) {
                     ReminderScheduler.schedule(app, entity.copy(id = id))
@@ -156,14 +180,30 @@ internal class TasksExecutor(private val app: MateApp) {
                     ?: return Reply(if (matches.isEmpty()) "No note matched “$q”." else "Multiple notes matched “$q”. Be more specific.", false)
                 dao.deleteNote(match.id)
                 app.memoryEngine.removeNoteMemory(match.content)
+                app.autonomy.recordAudit(
+                    toolId = "tasks.note",
+                    actionSummary = "Deleted note",
+                    riskTier = "T1",
+                    policyDecision = "AUTO_ALLOW",
+                    outcomeStatus = "Completed",
+                    undoPayloadJson = JsonCodec.encode(mapOf("undoKind" to "note_delete", "content" to match.content))
+                )
                 Reply("Deleted note: ${match.content.take(60)}.")
             }
             else -> {
                 val body = command.content?.trim().orEmpty()
                 if (body.isBlank()) return Reply("Say what to save in the note.", false)
                 val clipped = body.take(500)
-                dao.insertNote(NoteEntity(content = clipped))
+                val noteId = dao.insertNote(NoteEntity(content = clipped))
                 app.memoryEngine.remember(type = "NOTE", content = clipped, importanceScore = 0.8f)
+                app.autonomy.recordAudit(
+                    toolId = "tasks.note",
+                    actionSummary = "Saved note",
+                    riskTier = "T1",
+                    policyDecision = "AUTO_ALLOW",
+                    outcomeStatus = "Completed",
+                    undoPayloadJson = JsonCodec.encode(mapOf("undoKind" to "note_create", "noteId" to noteId, "content" to clipped))
+                )
                 Reply("Saved note.")
             }
         }

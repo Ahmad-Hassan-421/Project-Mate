@@ -31,7 +31,7 @@ class MateTasksStoreMigrationTest {
             close()
         }
 
-        val db = helper.runMigrationsAndValidate(testDb, 3, true, MateTasksStore.MIGRATION_1_2, MateTasksStore.MIGRATION_2_3)
+        val db = helper.runMigrationsAndValidate(testDb, 4, true, MateTasksStore.MIGRATION_1_2, MateTasksStore.MIGRATION_2_3, MateTasksStore.MIGRATION_3_4)
         db.query("SELECT content FROM notes").use { c ->
             assertEquals(1, c.count)
             c.moveToFirst()

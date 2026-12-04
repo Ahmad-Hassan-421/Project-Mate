@@ -96,38 +96,24 @@ class Prompt06DeviceTest : InstrumentationTestCase() {
 
     fun testSettingsFeaturesAndCommunicationConsent() {
         ready()
-        val previous = app.preferences.fastCommunication
-        app.preferences.fastCommunication = false
-        try {
-            val context = instrumentation.targetContext
-            instrumentation.startActivitySync(Intent(context, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-            click("Mate settings")
-            assertNotNull(awaitNode("Voice & listening"))
-            screenshot("settings")
-            val switch = "Send Messages & Calls toggle"
-            scrollTo(switch)
-            click(switch)
-            assertNotNull(awaitNode("Enable fast communication?"))
-            click("Cancel")
-            assertFalse(app.preferences.fastCommunication)
-            click(switch)
-            click("Enable")
-            assertTrue(app.preferences.fastCommunication)
-            click(switch)
-            assertFalse(app.preferences.fastCommunication)
-            scrollTo("Features")
-            click("Features")
-            assertNotNull(awaitNode("Find a command"))
-            screenshot("features")
-            val search = MateControls.active!!.nodes(automation.rootInActiveWindow).single { it.isVisibleToUser && it.isEditable }
-            val filter = android.os.Bundle().apply { putCharSequence(Node.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "undo") }
-            assertTrue(search.performAction(Node.ACTION_SET_TEXT, filter))
-            assertNotNull(awaitNode("Undo · Undo last action"))
-            click("‹  Back to settings")
-            assertNotNull(awaitNode("Voice & listening"))
-            assertFalse(app.preferences.fastCommunication)
-        } finally { app.preferences.fastCommunication = previous }
+        val context = instrumentation.targetContext
+        instrumentation.startActivitySync(Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        click("Mate settings")
+        assertNotNull(awaitNode("Voice & listening"))
+        screenshot("settings")
+        scrollTo("Autonomy, Trust & Security")
+        assertNotNull(awaitNode("Scoped Trust Rules (T2)"))
+        scrollTo("Features")
+        click("Features")
+        assertNotNull(awaitNode("Find a command"))
+        screenshot("features")
+        val search = MateControls.active!!.nodes(automation.rootInActiveWindow).single { it.isVisibleToUser && it.isEditable }
+        val filter = android.os.Bundle().apply { putCharSequence(Node.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "undo") }
+        assertTrue(search.performAction(Node.ACTION_SET_TEXT, filter))
+        assertNotNull(awaitNode("Undo · Undo last action"))
+        click("‹  Back to settings")
+        assertNotNull(awaitNode("Voice & listening"))
     }
 
     fun testInstagramReelsVerticalNavigation() {
