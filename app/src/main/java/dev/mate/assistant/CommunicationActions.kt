@@ -18,8 +18,8 @@ internal class CommunicationActions(private val app: MateApp) {
     private val allowedPackages get() = setOf(whatsapp)
 
     suspend fun perform(context: Context, request: AgentCommand.Communicate, fromVoice: Boolean,
-        scheduledRunId: String? = null, conversationApp: String? = null): Reply {
-        val scheduledApproved = scheduledRunId != null
+        scheduledRunId: String? = null, conversationApp: String? = null, preApproved: Boolean = false): Reply {
+        val scheduledApproved = scheduledRunId != null || preApproved
         if (!CommunicationPolicy.validRequest(request)) return Reply("Specify one exact recipient and a supported action.", false)
         if (app.getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked)
             return Reply("Unlock your phone before using communication actions.", false)

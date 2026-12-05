@@ -92,6 +92,39 @@ class AttentionBudgetManager(
         return BudgetDecision.ALLOW
     }
 
+    /**
+     * Evaluates passive notification-derived nudges (e.g., extracted commitments) against
+     * Quiet Hours and the hourly nudge cap so background traffic never spams the user.
+     */
+    @Synchronized
+    fun evaluatePassiveNudge(
+        source: String,
+        title: String,
+        detail: String,
+        nowMs: Long = System.currentTimeMillis(),
+        urgent: Boolean = false,
+        zone: ZoneId = ZoneId.systemDefault()
+    ): BudgetDecision {
+        if (isQuietHours(nowMs, zone)) {
+            queuedDigestItems += BatchedBriefingItem(
+                source = source,
+                title = title,
+                detail = detail,
+                createdAtMs = nowMs
+            )
+            return BudgetDecision.BATCH_QUIET_HOURS
+        }
+        val oneHourAgo = nowMs - 3_600_000L
+        while (nudgeTimestamps.isNotEmpty() && nudgeTimestamps.first() < oneHourAgo) {
+            nudgeTimestamps.removeFirst()
+        }
+        if (!urgent && nudgeTimestamps.size >= maxNudgesPerHour) {
+            return BudgetDecision.SUPPRESS_HOURLY_CAP
+        }
+        nudgeTimestamps.addLast(nowMs)
+        return BudgetDecision.ALLOW
+    }
+
     @Synchronized
     fun drainQueuedDigest(): List<BatchedBriefingItem> {
         val copy = queuedDigestItems.toList()

@@ -29,7 +29,8 @@ class DagExecutionEngine(
     private val store: DagStoreAdapter,
     private val toolRegistry: ToolRegistry,
     private val subagentRegistry: SubagentRegistry = SubagentRegistry(),
-    private val notifyCallback: suspend (String, String) -> Unit = { _, _ -> }
+    private val notifyCallback: suspend (String, String) -> Unit = { _, _ -> },
+    private val approvalGate: (suspend (DagNodeSpec, Map<String, Any?>, ToolExecutionContext) -> Boolean)? = null
 ) {
     private val foregroundUiMutex = Mutex()
 
@@ -72,9 +73,17 @@ class DagExecutionEngine(
                     )
                 }
                 node.status == DagNodeStatus.AWAITING_APPROVAL && node.id in approvedNodeIds -> {
+                    val nextStatus = if (node.type == DagNodeType.APPROVAL_GATE) {
+                        DagNodeStatus.SUCCEEDED
+                    } else {
+                        DagNodeStatus.PENDING
+                    }
+                    val outJson = if (nextStatus == DagNodeStatus.SUCCEEDED) {
+                        JsonCodec.encode(mapOf("output" to "Approved", "success" to true))
+                    } else node.outputPayloadJson
                     store.updateNode(
                         graphId,
-                        node.copy(status = DagNodeStatus.SUCCEEDED, outputPayloadJson = JsonCodec.encode(mapOf("output" to "Approved", "success" to true)))
+                        node.copy(status = nextStatus, outputPayloadJson = outJson, errorDetail = "")
                     )
                 }
                 node.status == DagNodeStatus.RUNNING ||
@@ -243,11 +252,25 @@ class DagExecutionEngine(
 
             DagNodeType.TOOL_CALL, DagNodeType.SUBAGENT_CALL -> {
                 val resolvedParams = parseResolvedParams(node.inputTemplateJson, nodeMap)
+                if (node.id !in approvedNodeIds && approvalGate != null) {
+                    val allowed = approvalGate.invoke(node, resolvedParams, ctx)
+                    if (!allowed) {
+                        val reason = "Awaiting approval for ${node.title}."
+                        store.updateNode(
+                            graphId,
+                            node.copy(status = DagNodeStatus.AWAITING_APPROVAL, errorDetail = reason)
+                        )
+                        return ToolResult(false, reason)
+                    }
+                }
+                val execCtx = if (node.id in approvedNodeIds) {
+                    ctx.copy(extras = ctx.extras + ("dagApproved" to true))
+                } else ctx
                 val maxAttempts = node.maxRetries.coerceAtLeast(0) + 1
                 var lastResult = ToolResult(false, "Execution did not run.")
 
                 for (attempt in 0 until maxAttempts) {
-                    if (node.requiresForegroundUi && ctx.isDeviceLocked) {
+                    if (node.requiresForegroundUi && execCtx.isDeviceLocked) {
                         val reason = "Unlock your phone before running ${node.title}."
                         store.updateNode(graphId, node.copy(status = DagNodeStatus.PAUSED_UNLOCK, errorDetail = reason))
                         return ToolResult(false, reason, needsUnlock = true)
@@ -256,10 +279,10 @@ class DagExecutionEngine(
                     lastResult = if (node.requiresForegroundUi) {
                         foregroundUiMutex.withLock {
                             preUiHook?.invoke(node)
-                            invokeToolOrSubagent(node, resolvedParams, ctx)
+                            invokeToolOrSubagent(node, resolvedParams, execCtx)
                         }
                     } else {
-                        invokeToolOrSubagent(node, resolvedParams, ctx)
+                        invokeToolOrSubagent(node, resolvedParams, execCtx)
                     }
 
                     if (lastResult.needsUnlock) {

@@ -266,7 +266,9 @@ class BroVoiceService : Service() {
             acceptCommand = { raw, alternatives ->
                 val prefs = app.preferences
                 val command = AgentParser.parseMatched(raw, prefs.fuzzyEnabled, prefs.matchThreshold.toDouble(), prefs.matchMargin.toDouble())
-                val accepted = command !is AgentCommand.Unknown || app.orchestrator.awaitingInput ||
+                val isMultiWordNaturalQuery = raw.trim().split(Regex("\\s+")).size >= 2
+                val accepted = command !is AgentCommand.Unknown || isMultiWordNaturalQuery ||
+                    app.orchestrator.awaitingInput ||
                     MateControls.active?.explorer?.hasContext == true || alternateSpokenControl(alternatives) != null
                 if (!accepted) {
                     app.diagnostics.finalTranscript(raw)

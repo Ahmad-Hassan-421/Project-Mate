@@ -36,6 +36,9 @@ class ActionOrchestrator(private val app: MateApp) {
             subagentRegistry = subagentRegistry,
             notifyCallback = { title, message ->
                 ReminderScheduler.notifyUser(app, (System.currentTimeMillis() % 100_000).toInt(), title, message)
+            },
+            approvalGate = { node, resolvedParams, ctx ->
+                evaluateDagNodeApproval(node, resolvedParams, ctx)
             }
         )
     }
@@ -473,6 +476,10 @@ class ActionOrchestrator(private val app: MateApp) {
                     )
                     dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
                 }
+                enqueueApprovalIfNeeded(dagRes)
+                if (dagRes.needsUnlock || dagRes.awaitingApprovalNodeId != null) {
+                    ReminderScheduler.hasWaitingChains = true
+                }
                 val reply = Reply(dagRes.summary, dagRes.status == DagGraphStatus.SUCCEEDED)
                 runningScheduled = false
                 if (needsUi && context !is android.app.Activity && MateControls.active != null) {
@@ -508,7 +515,52 @@ class ActionOrchestrator(private val app: MateApp) {
         )
         val ctx = buildToolContext(context, stepId, false, thread)
         val res = dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
+        enqueueApprovalIfNeeded(res)
+        if (res.awaitingInput) pausedDagGraphId = graph.graphId
         return Reply(res.summary, res.status == DagGraphStatus.SUCCEEDED)
+    }
+
+    private suspend fun evaluateDagNodeApproval(
+        node: DagNodeSpec,
+        resolvedParams: Map<String, Any?>,
+        ctx: ToolExecutionContext
+    ): Boolean {
+        val rawId = node.toolOrSubagentId
+        val tool = if (rawId.startsWith("cap:")) {
+            app.auton.toolRegistry.findByCapability(rawId.removePrefix("cap:"), allowUiFallback = true, allowNetwork = ctx.allowNetwork).firstOrNull()
+        } else {
+            app.auton.toolRegistry.get(rawId)
+        } ?: return true
+        val tier = tool.riskTier
+        if (tier == RiskTier.T0 || tier == RiskTier.T1) return true
+        if (ctx.scheduledRunId != null && tier == RiskTier.T2) return true
+        val recipient = resolvedParams["recipient"]?.toString()?.takeIf { it.isNotBlank() }
+        val scope = if (recipient != null) "recipient:$recipient" else "*"
+        return app.autonomy.evaluateTool(tool.id, tier, scope).canAutoExecute
+    }
+
+    private suspend fun enqueueApprovalIfNeeded(res: DagExecutionResult) {
+        val pendingId = res.awaitingApprovalNodeId ?: return
+        val pendingNode = dagStore.loadGraph(res.graphId)?.nodes?.firstOrNull { it.id == pendingId } ?: return
+        val resolvedId = if (pendingNode.toolOrSubagentId.startsWith("cap:")) {
+            app.auton.toolRegistry.findByCapability(pendingNode.toolOrSubagentId.removePrefix("cap:")).firstOrNull()?.id
+                ?: pendingNode.toolOrSubagentId
+        } else pendingNode.toolOrSubagentId
+        val tool = app.auton.toolRegistry.get(resolvedId)
+        val tier = tool?.riskTier ?: RiskTier.T2
+        val paramsMap = JsonCodec.parseObject(pendingNode.inputTemplateJson).getOrNull().orEmpty()
+        val recipient = paramsMap["recipient"]?.toString()?.takeIf { it.isNotBlank() }
+        val scopeSuggestion = if (recipient != null) "recipient:$recipient" else "*"
+        app.autonomy.enqueueApproval(
+            graphId = res.graphId,
+            nodeId = pendingNode.id,
+            toolId = resolvedId,
+            riskTier = tier,
+            title = pendingNode.title,
+            summary = res.summary,
+            paramsJson = pendingNode.inputTemplateJson,
+            scopeSuggestion = scopeSuggestion
+        )
     }
 
     internal suspend fun resolveDagApproval(graphId: String, nodeId: String, approved: Boolean): DagExecutionResult? {
@@ -558,22 +610,26 @@ class ActionOrchestrator(private val app: MateApp) {
         )
         val ctx = buildToolContext(context, id, fromVoice, thread)
         val res = dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
-        if (res.awaitingApprovalNodeId != null) {
-            val pendingNode = dagStore.loadGraph(graph.graphId)?.nodes?.firstOrNull { it.id == res.awaitingApprovalNodeId }
-            if (pendingNode != null) {
-                app.autonomy.enqueueApproval(
-                    graphId = graph.graphId,
-                    nodeId = pendingNode.id,
-                    toolId = pendingNode.toolOrSubagentId,
-                    riskTier = RiskTier.T2,
-                    title = pendingNode.title,
-                    summary = res.summary,
-                    paramsJson = pendingNode.inputTemplateJson
-                )
-            }
-        }
+        enqueueApprovalIfNeeded(res)
         if (res.awaitingInput) pausedDagGraphId = graph.graphId
         return Reply(res.summary, res.status == DagGraphStatus.SUCCEEDED)
+    }
+
+    private val selfAuditingTools = setOf(
+        "tasks.note", "tasks.reminder", "guard.ban", "comms.notification_reply", "comms.whatsapp"
+    )
+
+    private suspend fun recordUnifiedToolAudit(outcome: AutonV2Outcome, fallbackToolId: String?, ctx: ToolExecutionContext) {
+        val usedToolId = outcome.trace.lastOrNull { !it.toolId.isNullOrBlank() }?.toolId ?: fallbackToolId ?: return
+        if (usedToolId in selfAuditingTools || usedToolId.startsWith("mcp.")) return
+        val tool = app.auton.toolRegistry.get(usedToolId) ?: return
+        app.autonomy.recordAudit(
+            toolId = tool.id,
+            actionSummary = "${tool.name}: ${outcome.output.take(120)}",
+            riskTier = tool.riskTier.name,
+            policyDecision = if (ctx.extras["dagApproved"] == true) "APPROVED_ONCE" else "AUTO_ALLOW",
+            outcomeStatus = if (outcome.success) "Completed" else "Failed"
+        )
     }
 
     private suspend fun performPlan(
@@ -605,6 +661,7 @@ class ActionOrchestrator(private val app: MateApp) {
                 false
             )
         }
+        recordUnifiedToolAudit(outcome, plan.preferredToolId, ctx)
         return Reply(outcome.output, outcome.success, outcome.dispatched)
     }
 
@@ -642,6 +699,7 @@ class ActionOrchestrator(private val app: MateApp) {
         )
         val ctx = buildToolContext(context, id, fromVoice, thread)
         val outcome = app.auton.executePlan(plan, ctx, memory)
+        recordUnifiedToolAudit(outcome, toolId, ctx)
         val result = Reply(outcome.output, outcome.success, outcome.dispatched)
         recordMemory(command, result)
         if(MateControls.active?.explorer?.awaitingChoice==true && pending==null) slot("select",setOf(engine().pkg()),verb=(command as? AgentCommand.ElementAction)?.verb ?: "click")
