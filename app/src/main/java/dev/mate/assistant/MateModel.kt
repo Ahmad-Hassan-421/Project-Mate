@@ -81,6 +81,7 @@ class MateApp : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         auton.onTrimMemory(level)
+        memoryEngine.onTrimMemory(level)
         resources.enforceDiscipline(level)
     }
 }

@@ -9,6 +9,7 @@ import androidx.work.WorkerParameters
 import dev.mate.commands.CommunicationPolicy
 import dev.mate.memory.*
 import dev.mate.tools.JsonCodec
+import java.io.File
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -22,9 +23,67 @@ import java.util.concurrent.TimeUnit
 internal class MemoryEngine(private val app: MateApp) {
     private val dao get() = app.tasksStore.tasks()
     val workingContext = WorkingContextStore()
-    val embedder: LocalEmbeddingProvider = HybridTfIdfEmbeddingProvider()
-    val vectorIndex = LocalVectorIndex(embedder)
+
+    @Volatile
+    private var cachedEntityBindings: List<EntityAliasBinding> = emptyList()
+
+    private val hybridFallback = EntityExpandedHybridEmbeddingProvider(
+        delegate = HybridTfIdfEmbeddingProvider(),
+        bindingsProvider = { cachedEntityBindings }
+    )
+
+    val neuralEmbedder = OnDeviceNeuralEmbeddingProvider(
+        modelDirsProvider = {
+            listOfNotNull(
+                app.getExternalFilesDir("models/embedder"),
+                File(app.filesDir, "models/embedder")
+            )
+        },
+        ramHeadroomChecker = {
+            val snap = app.resources.snapshot()
+            !snap.lowMemory && snap.availRamMb >= 380L
+        },
+        fallback = hybridFallback
+    )
+
+    val embedder: LocalEmbeddingProvider get() = neuralEmbedder
+    val vectorIndex = LocalVectorIndex(neuralEmbedder)
     val consolidator = MemoryConsolidator(app, dao, vectorIndex)
+
+    fun onTrimMemory(level: Int) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            neuralEmbedder.evict()
+        } else {
+            neuralEmbedder.unloadIfIdle()
+        }
+    }
+
+    fun embedderStatusSummary(): String = neuralEmbedder.statusSummary()
+
+    private suspend fun loadEntityAliasBindings(): List<EntityAliasBinding> {
+        val entities = dao.allEntities()
+        val entityBindings = entities.map { node ->
+            val meta = JsonCodec.parseObject(node.metadataJson).getOrNull().orEmpty()
+            @Suppress("UNCHECKED_CAST")
+            val aliasList = (meta["aliases"] as? List<*>)?.mapNotNull { it?.toString() }.orEmpty()
+            val roleAlias = meta["relation"]?.toString()?.takeIf { it.isNotBlank() }
+            EntityAliasBinding(
+                primaryName = node.name,
+                aliases = buildSet {
+                    add(node.canonicalKey)
+                    addAll(aliasList)
+                    roleAlias?.let(::add)
+                },
+                kind = node.kind
+            )
+        }
+        val appBindings = AppNicknameStore(app).exportAll().map { (pkg, aliases) ->
+            EntityAliasBinding(primaryName = pkg.substringAfterLast('.'), aliases = aliases.toSet(), kind = "APP")
+        }
+        val merged = entityBindings + appBindings
+        cachedEntityBindings = merged
+        return merged
+    }
 
     private fun deviceId(): String = DeviceIdentity.id(app)
 
@@ -106,8 +165,15 @@ internal class MemoryEngine(private val app: MateApp) {
         val rows = dao.recentMemoryChunks(300)
             .let { list -> if (types == null) list else list.filter { it.type in types } }
         if (rows.isEmpty()) return emptyList()
+        val bindings = loadEntityAliasBindings()
         val now = System.currentTimeMillis()
-        val ranked = vectorIndex.rank(query, rows.map { it.toMemoryRecord() }, topK = topK, nowMs = now)
+        val ranked = vectorIndex.rank(
+            query = query,
+            candidates = rows.map { it.toMemoryRecord() },
+            topK = topK,
+            nowMs = now,
+            entityBindings = bindings
+        )
         if (ranked.isNotEmpty()) {
             dao.touchMemoryChunks(ranked.map { it.record.id }, now)
         }
@@ -131,6 +197,7 @@ internal class MemoryEngine(private val app: MateApp) {
             }
         }
 
+        val bindings = loadEntityAliasBindings()
         val now = System.currentTimeMillis()
         val noteRecords = allNotes.map { note ->
             MemoryRecord(
@@ -148,7 +215,7 @@ internal class MemoryEngine(private val app: MateApp) {
                 privacyRedacted = false
             )
         }
-        val ranked = vectorIndex.rank(clean, noteRecords, topK = limit, nowMs = now, minScore = 0.14)
+        val ranked = vectorIndex.rank(clean, noteRecords, topK = limit, nowMs = now, minScore = 0.14, entityBindings = bindings)
         val noteById = allNotes.associateBy { it.id }
         return ranked.mapNotNull { noteById[it.record.id] }
     }

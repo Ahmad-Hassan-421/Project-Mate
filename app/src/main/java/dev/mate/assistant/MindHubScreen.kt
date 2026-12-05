@@ -243,102 +243,10 @@ internal fun MindHubScreen(
                 else -> {
                     val netBadge = remember(prefRevision) { app.network.statusBadge() }
                     val slmStatus = remember(prefRevision) { app.auton.slmProvider.statusSummary() }
+                    val embStatus = remember(prefRevision) { app.memoryEngine.embedderStatusSummary() }
                     val resHealth = remember(prefRevision) { app.resources.healthSummary() }
                     val toolCount = app.auton.toolRegistry.all().size
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        item {
-                            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                                        Text("LAN / OpenAI-Compat LLM", style = MaterialTheme.typography.titleSmall, color = MateCyan)
-                                        Text(
-                                            if (lanHealth?.ok == true) "LAN LLM Active" else "On-Device Fallback",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (lanHealth?.ok == true) MateMint else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        AssistChip(
-                                            onClick = {
-                                                lanUrlDraft = "http://192.168.1.100:11434/v1"
-                                                lanModelDraft = "llama3.2"
-                                                app.preferences.remoteLlmEndpoint = lanUrlDraft
-                                                app.preferences.remoteLlmModel = lanModelDraft
-                                            },
-                                            label = { Text("Ollama (:11434)") }
-                                        )
-                                        AssistChip(
-                                            onClick = {
-                                                lanUrlDraft = "http://192.168.1.100:20128/v1"
-                                                lanModelDraft = "default"
-                                                app.preferences.remoteLlmEndpoint = lanUrlDraft
-                                                app.preferences.remoteLlmModel = lanModelDraft
-                                            },
-                                            label = { Text("OmniRoute (:20128)") }
-                                        )
-                                        AssistChip(
-                                            onClick = {
-                                                if (!app.preferences.privacyMode) {
-                                                    app.preferences.networkMode = "LOCAL_LAN_ONLY"
-                                                }
-                                            },
-                                            label = { Text(if (app.network.currentMode() == dev.mate.network.NetworkMode.LOCAL_LAN_ONLY) "LAN Gate: ON" else "Enable LAN Gate") }
-                                        )
-                                    }
-                                    OutlinedTextField(
-                                        value = lanUrlDraft,
-                                        onValueChange = { lanUrlDraft = it.take(200); app.preferences.remoteLlmEndpoint = it.trim() },
-                                        label = { Text("Base URL (e.g. http://192.168.x.x:11434/v1)") },
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth().testTag("lan_llm_url")
-                                    )
-                                    OutlinedTextField(
-                                        value = lanModelDraft,
-                                        onValueChange = { lanModelDraft = it.take(80); app.preferences.remoteLlmModel = it.trim() },
-                                        label = { Text("Model ID (e.g. llama3.2)") },
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                    OutlinedTextField(
-                                        value = lanKeyDraft,
-                                        onValueChange = { lanKeyDraft = it.take(200); app.preferences.remoteLlmApiKey = it.trim() },
-                                        label = { Text("API Key (optional · Keystore protected)") },
-                                        visualTransformation = PasswordVisualTransformation(),
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text("Timeout:", style = MaterialTheme.typography.labelMedium)
-                                        listOf(10, 15, 30).forEach { sec ->
-                                            FilterChip(
-                                                selected = lanTimeoutSec == sec,
-                                                onClick = { lanTimeoutSec = sec; app.preferences.remoteLlmTimeoutSec = sec },
-                                                label = { Text("${sec}s") }
-                                            )
-                                        }
-                                        Spacer(Modifier.weight(1f))
-                                        Button(
-                                            enabled = !lanTesting,
-                                            onClick = {
-                                                lanTesting = true
-                                                scope.launch {
-                                                    lanHealth = app.network.remoteLlmProvider.testConnection()
-                                                    lanTesting = false
-                                                }
-                                            },
-                                            modifier = Modifier.testTag("lan_test_btn")
-                                        ) { Text(if (lanTesting) "Testing…" else "Test Connection") }
-                                    }
-                                    lanHealth?.let { h ->
-                                        Text(
-                                            "${h.statusLabel} · ${h.detail}",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = if (h.ok) MateMint else MateAmber
-                                        )
-                                    }
-                                }
-                            }
-                        }
                         item {
                             Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -346,6 +254,7 @@ internal fun MindHubScreen(
                                     Text("Device: $resHealth", style = MaterialTheme.typography.bodySmall)
                                     Text("Network Gate: $netBadge", style = MaterialTheme.typography.bodySmall)
                                     Text("Local SLM: $slmStatus", style = MaterialTheme.typography.bodySmall)
+                                    Text("Embedder: $embStatus", style = MaterialTheme.typography.bodySmall)
                                     Text("Registered Capabilities: $toolCount tools · Trust Rules: ${trustRules.size}", style = MaterialTheme.typography.bodySmall)
                                 }
                             }
