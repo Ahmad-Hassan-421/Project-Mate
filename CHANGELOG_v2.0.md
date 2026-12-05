@@ -1,3 +1,27 @@
+# Changelog — Mate Agent `v2.0.1` (Build 31)
+
+## Stabilization, Real-Device Hardening & Intelligence Upgrades (from `v2.0.0` Build 30)
+
+- **Gap #1 & #6 — Unified `:app` DAG/Approval Wiring & Passive Notification Proactivity (Phase 1):**
+  - Unified `DagExecutionEngine.approvalGate` + `enqueueApprovalIfNeeded` across compound workflows, routines, and scheduled chains; ensured unified `AuditEventEntity` recording in `ActionOrchestrator`; enabled multi-word natural queries in `BroVoiceService` to reach `AutonReasonerV2`.
+  - Wired `MateNotificationListener` non-banned messaging alerts (deduped) through `ContextTriggerBus` -> `CommitmentExtractor.extractFromNotification` -> `MemoryEngine` -> `AttentionBudgetManager.evaluatePassiveNudge` (honoring Quiet Hours & Privacy Mode kill-switch while keeping Quiet Guard isolated).
+- **Gap #2 & Improvement #2 — SQLite `v1 -> v5` Migration Verification & Encrypted Brain Backup (Phase 2):**
+  - Added instrumented `RoomMigrationAndBackupTest` using `MigrationTestHelper` proving real Android SQLite `v1 -> v5` (`MateTasksStore`) and `v1 -> v2` (`MateStore`) zero-data-loss upgrades.
+  - Added `BrainCrypto` (`PBKDF2WithHmacSHA256` + `AES-256-GCM`) and transactional SAF `.matebackup` export/restore via `BrainBackupManager` in `Mind -> Tools & Privacy` (excluding `privacyRedacted = true` records by default).
+- **Gap #4 & Improvement #1 — LAN Cleartext Hardening, Resolved-IP Gate & One-Tap LAN LLM UI (Phase 3):**
+  - Hardened `NetworkPolicyGate` with anti-DNS-rebinding private-IP validation, HTTPS enforcement on public connectors, zero-DNS guarantees under `OFFLINE_ONLY` / Privacy Mode, and a bounded RFC1918 HTTP socket path pairing with strict `base-config cleartextTrafficPermitted="false"` in `network_security_config.xml`.
+  - Neutralized transitive ML Kit `datatransport` background telemetry services/receivers in `AndroidManifest.xml`.
+  - Added Keystore-backed `ApiKeyVault` in `AgentPreferences`, URL/health checks (`RemoteLlmProvider.testConnection()`), and presets (`Ollama :11434`, `OmniRoute :20128`, `Custom`) + live health test UI in `Mind -> Tools & Privacy`.
+- **Gap #3 & Improvement #3 — Entity-Aware Semantic Recall & Pluggable Neural Embedder Slot (Phase 4):**
+  - Added `SemanticQueryExpander` + `EntityExpandedHybridEmbeddingProvider` expanding queries across `EntityNodeEntity` relations, `AppNicknameStore` aliases, and offline domain synonyms (`0.75x` vector expansion + dedicated entity boost).
+  - Added `OnDeviceNeuralEmbeddingProvider` lazy loader for `models/embedder/` (`MQEV1`/`.onnx`) with RAM headroom gating, idle auto-unload, `onTrimMemory()` eviction, and automatic hybrid fallback.
+- **Gap #5 & Improvement #4 — Android OS Lifecycle Hardening & System Guard Health (Phase 5):**
+  - Hardened `ApprovalActionReceiver` (`goAsync()` awaiting DB + DAG resume) and `AutonomyManager` unique URI `PendingIntent`s.
+  - Registered lifecycle-safe `ACTION_USER_PRESENT` unlock monitoring inside `MateControls`, added `MateBootReceiver` + `BootRecoveryCoordinator` (`BOOT_COMPLETED`, `LOCKED_BOOT_COMPLETED`, `USER_UNLOCKED`, `MY_PACKAGE_REPLACED`), and hardened `MateCallScreeningService` IO/unlock safety.
+  - Added `SystemGuardHealth` check card with one-tap repair actions in `Mind -> Tools & Privacy` and a status indicator badge on the `Mind` tab.
+
+---
+
 # Changelog — Mate Agent `v2.0.0` (Build 30)
 
 ## Highlights (Upgraded from `v0.9.6` Build 23)
