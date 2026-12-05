@@ -225,16 +225,12 @@ class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext as? MateApp ?: return
         when (intent.action) {
-            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED,
+            Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED,
             AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED -> {
                 val pending = goAsync()
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     try {
-                        val now = System.currentTimeMillis()
-                        val dao = app.tasksStore.tasks()
-                        dao.upcomingReminders(now).forEach { ReminderScheduler.schedule(context, it) }
-                        dao.upcomingChains(now).forEach { ReminderScheduler.scheduleChain(context, it) }
-                        ReminderScheduler.resumeDueChains(app)
+                        BootRecoveryCoordinator.recover(app)
                     } finally {
                         pending.finish()
                     }

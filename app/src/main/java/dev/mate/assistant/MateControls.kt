@@ -4,6 +4,10 @@ import android.accessibilityservice.*
 import android.accessibilityservice.AccessibilityService.*
 import android.app.AlertDialog
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
@@ -41,6 +45,7 @@ class MateControls : AccessibilityService() {
     private var bannedCheckAt = 0L
     @Volatile private var lastUserAppPackage: String? = null
     private var executionView: android.view.View? = null
+    private var unlockReceiver: BroadcastReceiver? = null
     private var confirmation: kotlinx.coroutines.CancellableContinuation<Boolean>? = null
     private var confirmDialog: AlertDialog? = null
     private val reader by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
@@ -66,12 +71,32 @@ class MateControls : AccessibilityService() {
         }
         accessibilityButtonController.registerAccessibilityButtonCallback(button)
         explorer.overlay.entry((application as MateApp).preferences.floatingExplorer)
+        registerUnlockReceiver()
         scope.launch {
             val app = application as MateApp
             if (getSystemService(KeyguardManager::class.java)?.isDeviceLocked == false) {
                 ReminderScheduler.resumeDueChains(app)
+                app.orchestrator.resumePendingDagGraphs(app)
             }
         }
+    }
+
+    private fun registerUnlockReceiver() {
+        if (unlockReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_USER_PRESENT) {
+                    (application as MateApp).triggerBus.onUnlockOrScreenOn()
+                }
+            }
+        }
+        androidx.core.content.ContextCompat.registerReceiver(
+            this,
+            receiver,
+            IntentFilter(Intent.ACTION_USER_PRESENT),
+            androidx.core.content.ContextCompat.RECEIVER_EXPORTED
+        )
+        unlockReceiver = receiver
     }
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         val pkg = event.packageName?.toString().orEmpty()
@@ -227,6 +252,8 @@ class MateControls : AccessibilityService() {
         (application as MateApp).orchestrator.cancel()
         dialog?.dismiss()
         accessibilityButtonController.unregisterAccessibilityButtonCallback(button)
+        unlockReceiver?.let { rec -> runCatching { unregisterReceiver(rec) } }
+        unlockReceiver = null
         reader.close()
         scope.cancel()
         super.onDestroy()

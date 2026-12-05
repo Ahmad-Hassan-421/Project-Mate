@@ -220,7 +220,7 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
         }
         SettingsGroup("General") {
             OutlinedButton(onClick = onFeatures, modifier = Modifier.fillMaxWidth()) { Text("Features") }
-            Text("Mate 2.0.0 · Dot-class Android assistant", style = MaterialTheme.typography.bodyMedium)
+            Text("Mate 2.0.1 · Dot-class Android assistant", style = MaterialTheme.typography.bodyMedium)
             if ((app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                 SettingToggle("Voice diagnostics", diagnostics, "Shows timing and stage names for this process.") { diagnostics = it; app.diagnostics.enabled = it }
                 if (diagnostics && !prefs.privacyMode) stages.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }

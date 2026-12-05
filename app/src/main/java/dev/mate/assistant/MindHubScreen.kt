@@ -1,5 +1,8 @@
 package dev.mate.assistant
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -11,9 +14,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.time.Instant
@@ -54,6 +61,46 @@ internal fun MindHubScreen(
     var toolsSubPage by remember { mutableStateOf("Overview") } // Overview | Explorer | Chats | Activity
     var noteDraft by remember { mutableStateOf("") }
     var chatSearch by remember { mutableStateOf("") }
+    var backupMode by remember { mutableStateOf<String?>(null) } // "EXPORT" | "IMPORT"
+    var pendingUri by remember { mutableStateOf<Uri?>(null) }
+    var passphrase by remember { mutableStateOf("") }
+    var includeRedacted by remember { mutableStateOf(false) }
+    var backupStatus by remember { mutableStateOf<String?>(null) }
+    var lanUrlDraft by remember { mutableStateOf(app.preferences.remoteLlmEndpoint) }
+    var lanModelDraft by remember { mutableStateOf(app.preferences.remoteLlmModel) }
+    var lanKeyDraft by remember { mutableStateOf(app.preferences.remoteLlmApiKey) }
+    var lanTimeoutSec by remember { mutableStateOf(app.preferences.remoteLlmTimeoutSec) }
+    var lanHealth by remember { mutableStateOf<dev.mate.network.LanHealthResult?>(null) }
+    var lanTesting by remember { mutableStateOf(false) }
+    var guardHealth by remember { mutableStateOf(SystemGuardHealth.evaluate(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                guardHealth = SystemGuardHealth.evaluate(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val roleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        guardHealth = SystemGuardHealth.evaluate(context)
+    }
+
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri != null) {
+            pendingUri = uri
+            passphrase = ""
+            backupMode = "EXPORT"
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            pendingUri = uri
+            passphrase = ""
+            backupMode = "IMPORT"
+        }
+    }
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -213,9 +260,56 @@ internal fun MindHubScreen(
                 else -> {
                     val netBadge = remember(prefRevision) { app.network.statusBadge() }
                     val slmStatus = remember(prefRevision) { app.auton.slmProvider.statusSummary() }
+                    val embStatus = remember(prefRevision) { app.memoryEngine.embedderStatusSummary() }
                     val resHealth = remember(prefRevision) { app.resources.healthSummary() }
                     val toolCount = app.auton.toolRegistry.all().size
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        item {
+                            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("System Guard Health", style = MaterialTheme.typography.titleSmall, color = MateCyan)
+                                        Text(
+                                            if (guardHealth.needsAttention) "${guardHealth.issueCount} need setup" else "All active",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (guardHealth.needsAttention) MateAmber else MateMint
+                                        )
+                                    }
+                                    guardHealth.items.forEach { item ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(item.label, style = MaterialTheme.typography.labelLarge)
+                                                Text(item.detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                            if (item.healthy) {
+                                                Text("OK", style = MaterialTheme.typography.labelMedium, color = MateMint)
+                                            } else {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        val fix = SystemGuardHealth.fixIntent(context, item.id)
+                                                        if (item.id == HealthFixAction.CALL_SCREENING_ROLE) {
+                                                            runCatching { roleLauncher.launch(fix) }
+                                                        } else {
+                                                            runCatching { context.startActivity(fix) }
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                    modifier = Modifier.testTag("guard_fix_${item.id.name}")
+                                                ) { Text("Fix") }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         item {
                             Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -223,7 +317,125 @@ internal fun MindHubScreen(
                                     Text("Device: $resHealth", style = MaterialTheme.typography.bodySmall)
                                     Text("Network Gate: $netBadge", style = MaterialTheme.typography.bodySmall)
                                     Text("Local SLM: $slmStatus", style = MaterialTheme.typography.bodySmall)
+                                    Text("Embedder: $embStatus", style = MaterialTheme.typography.bodySmall)
                                     Text("Registered Capabilities: $toolCount tools · Trust Rules: ${trustRules.size}", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                        item {
+                            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                        Text("LAN / OpenAI-Compat LLM", style = MaterialTheme.typography.titleSmall, color = MateCyan)
+                                        Text(
+                                            if (lanHealth?.ok == true) "LAN LLM Active" else "On-Device Fallback",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (lanHealth?.ok == true) MateMint else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        AssistChip(
+                                            onClick = {
+                                                lanUrlDraft = "http://192.168.1.100:11434/v1"
+                                                lanModelDraft = "llama3.2"
+                                                app.preferences.remoteLlmEndpoint = lanUrlDraft
+                                                app.preferences.remoteLlmModel = lanModelDraft
+                                            },
+                                            label = { Text("Ollama (:11434)") }
+                                        )
+                                        AssistChip(
+                                            onClick = {
+                                                lanUrlDraft = "http://192.168.1.100:20128/v1"
+                                                lanModelDraft = "default"
+                                                app.preferences.remoteLlmEndpoint = lanUrlDraft
+                                                app.preferences.remoteLlmModel = lanModelDraft
+                                            },
+                                            label = { Text("OmniRoute (:20128)") }
+                                        )
+                                        AssistChip(
+                                            onClick = {
+                                                if (!app.preferences.privacyMode) {
+                                                    app.preferences.networkMode = "LOCAL_LAN_ONLY"
+                                                }
+                                            },
+                                            label = { Text(if (app.network.currentMode() == dev.mate.network.NetworkMode.LOCAL_LAN_ONLY) "LAN Gate: ON" else "Enable LAN Gate") }
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = lanUrlDraft,
+                                        onValueChange = { lanUrlDraft = it.take(200); app.preferences.remoteLlmEndpoint = it.trim() },
+                                        label = { Text("Base URL (e.g. http://192.168.x.x:11434/v1)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth().testTag("lan_llm_url")
+                                    )
+                                    OutlinedTextField(
+                                        value = lanModelDraft,
+                                        onValueChange = { lanModelDraft = it.take(80); app.preferences.remoteLlmModel = it.trim() },
+                                        label = { Text("Model ID (e.g. llama3.2)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = lanKeyDraft,
+                                        onValueChange = { lanKeyDraft = it.take(200); app.preferences.remoteLlmApiKey = it.trim() },
+                                        label = { Text("API Key (optional · Keystore protected)") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text("Timeout:", style = MaterialTheme.typography.labelMedium)
+                                        listOf(10, 15, 30).forEach { sec ->
+                                            FilterChip(
+                                                selected = lanTimeoutSec == sec,
+                                                onClick = { lanTimeoutSec = sec; app.preferences.remoteLlmTimeoutSec = sec },
+                                                label = { Text("${sec}s") }
+                                            )
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        Button(
+                                            enabled = !lanTesting,
+                                            onClick = {
+                                                lanTesting = true
+                                                scope.launch {
+                                                    lanHealth = app.network.remoteLlmProvider.testConnection()
+                                                    lanTesting = false
+                                                }
+                                            },
+                                            modifier = Modifier.testTag("lan_test_btn")
+                                        ) { Text(if (lanTesting) "Testing…" else "Test Connection") }
+                                    }
+                                    lanHealth?.let { h ->
+                                        Text(
+                                            "${h.statusLabel} · ${h.detail}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (h.ok) MateMint else MateAmber
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        item {
+                            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Encrypted Brain Backup (.matebackup)", style = MaterialTheme.typography.titleSmall, color = MateCyan)
+                                    Text(
+                                        "Export or restore memories, commitments, missions, trust rules, notes, routines, aliases, and Quiet Guard with AES-256-GCM.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = { exportLauncher.launch("mate-brain-backup.matebackup") },
+                                            modifier = Modifier.testTag("brain_export_btn")
+                                        ) { Text("Export") }
+                                        OutlinedButton(
+                                            onClick = { importLauncher.launch(arrayOf("*/*")) },
+                                            modifier = Modifier.testTag("brain_import_btn")
+                                        ) { Text("Restore") }
+                                    }
+                                    backupStatus?.let { msg ->
+                                        Text(msg, style = MaterialTheme.typography.labelMedium, color = MateMint)
+                                    }
                                 }
                             }
                         }
@@ -261,6 +473,70 @@ internal fun MindHubScreen(
                     }
                 }
             }
+        }
+
+        if (backupMode != null && pendingUri != null) {
+            val isExport = backupMode == "EXPORT"
+            AlertDialog(
+                onDismissRequest = { backupMode = null; pendingUri = null },
+                title = { Text(if (isExport) "Encrypt Brain Backup" else "Restore Brain Backup") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            if (isExport) "Enter a passphrase (at least 6 characters) to encrypt this snapshot with AES-256-GCM."
+                            else "Enter the passphrase used to encrypt this .matebackup file.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        OutlinedTextField(
+                            value = passphrase,
+                            onValueChange = { passphrase = it },
+                            label = { Text("Passphrase") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (isExport) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = includeRedacted, onCheckedChange = { includeRedacted = it })
+                                Text("Include privacy-redacted entries", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = passphrase.length >= 6,
+                        onClick = {
+                            val targetUri = pendingUri ?: return@Button
+                            val secret = passphrase
+                            val exportMode = isExport
+                            val withRedacted = includeRedacted
+                            backupMode = null
+                            pendingUri = null
+                            passphrase = ""
+                            scope.launch {
+                                val manager = BrainBackupManager(app)
+                                val res = runCatching {
+                                    if (exportMode) manager.exportToUri(targetUri, secret, withRedacted)
+                                    else manager.importFromUri(targetUri, secret)
+                                }
+                                backupStatus = res.fold(
+                                    onSuccess = { st ->
+                                        if (exportMode) "Exported ${st.total} items safely (.matebackup)."
+                                        else "Restored ${st.total} items transactionally."
+                                    },
+                                    onFailure = { e -> e.message ?: "Backup operation failed." }
+                                )
+                            }
+                        }
+                    ) { Text(if (isExport) "Encrypt & Save" else "Decrypt & Restore") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { backupMode = null; pendingUri = null; passphrase = "" }) {
+                        Text("Cancel")
+                    }
+                }
+            )
         }
     }
 }

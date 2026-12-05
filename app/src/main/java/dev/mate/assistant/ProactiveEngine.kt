@@ -13,6 +13,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import dev.mate.dag.*
+import dev.mate.memory.CommitmentExtractor
 import dev.mate.proactive.*
 import dev.mate.tools.JsonCodec
 import dev.mate.tools.RiskTier
@@ -65,6 +66,10 @@ internal class ContextTriggerBus(private val app: MateApp) {
             filter,
             ContextCompat.RECEIVER_EXPORTED
         )
+        ensurePeriodicSweepScheduled()
+    }
+
+    fun ensurePeriodicSweepScheduled() {
         runCatching {
             val req = PeriodicWorkRequestBuilder<ProactiveSweepWorker>(15, TimeUnit.MINUTES).build()
             WorkManager.getInstance(app).enqueueUniquePeriodicWork(
@@ -230,6 +235,12 @@ internal class MissionManager(private val app: MateApp) {
     }
 
     suspend fun onTriggerEvent(event: ContextTriggerEvent) {
+        if (app.preferences.privacyMode) return
+
+        if (event.type == TriggerType.NOTIFICATION_POSTED) {
+            extractPassiveNotificationCommitment(event)
+        }
+
         val active = dao.activeMissions()
         for (entity in active) {
             val spec = entity.toSpec()
@@ -241,6 +252,61 @@ internal class MissionManager(private val app: MateApp) {
             dao.markMissionTriggered(entity.id, event.timestampMs)
             executeMission(entity, event)
         }
+    }
+
+    private val passiveMessagingPackages = setOf(
+        "com.whatsapp",
+        "com.whatsapp.w4b",
+        "com.google.android.apps.messaging",
+        "com.android.mms",
+        "com.samsung.android.messaging",
+        "org.telegram.messenger",
+        "com.facebook.orca"
+    )
+
+    internal suspend fun extractPassiveNotificationCommitment(event: ContextTriggerEvent): CommitmentEntity? {
+        if (app.preferences.privacyMode) return null
+        val pkg = event.payload["package"].orEmpty()
+        if (pkg !in passiveMessagingPackages) return null
+        val sender = event.payload["sender"].orEmpty()
+        val text = event.payload["text"].orEmpty()
+        val draft = CommitmentExtractor.extractFromNotification(sender, text, event.timestampMs) ?: return null
+
+        val dup = dao.activeCommitments().any { existing ->
+            existing.title.equals(draft.title, ignoreCase = true)
+        }
+        if (dup) return null
+
+        val saved = app.memoryEngine.trackCommitment(
+            title = draft.title,
+            counterpartyName = draft.counterpartyName,
+            dueAtMs = draft.dueAtMs,
+            sourceRef = "notif:$pkg:${sender.take(40)}",
+            confidence = draft.confidence
+        ) ?: return null
+
+        app.memoryEngine.remember(
+            type = "COMMITMENT",
+            content = "Notification commitment: ${saved.title}",
+            importanceScore = 0.85f
+        )
+
+        val decision = budget.evaluatePassiveNudge(
+            source = "notif:$pkg",
+            title = "Tracked commitment: ${saved.title}",
+            detail = text.take(120),
+            nowMs = event.timestampMs,
+            urgent = false
+        )
+        if (decision == BudgetDecision.ALLOW) {
+            ReminderScheduler.notifyUser(
+                app,
+                (95000 + (saved.id % 1000)).toInt(),
+                "Commitment tracked",
+                saved.title
+            )
+        }
+        return saved
     }
 
     private suspend fun executeMission(entity: MissionEntity, event: ContextTriggerEvent) {

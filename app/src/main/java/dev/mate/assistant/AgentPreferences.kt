@@ -1,7 +1,68 @@
 package dev.mate.assistant
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+private object ApiKeyVault {
+    private const val KEY_ALIAS = "mate_lan_api_key_v1"
+    private const val PREFIX = "KS1:"
+
+    private fun getOrCreateKey(): SecretKey? = runCatching {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(KEY_ALIAS, null) as? SecretKey) ?: run {
+            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            gen.init(
+                KeyGenParameterSpec.Builder(
+                    KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
+            )
+            gen.generateKey()
+        }
+    }.getOrNull()
+
+    fun seal(raw: String): String {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return ""
+        val key = getOrCreateKey() ?: return clean
+        return runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val cipherText = cipher.doFinal(clean.toByteArray(Charsets.UTF_8))
+            val packed = ByteArray(cipher.iv.size + cipherText.size)
+            System.arraycopy(cipher.iv, 0, packed, 0, cipher.iv.size)
+            System.arraycopy(cipherText, 0, packed, cipher.iv.size, cipherText.size)
+            PREFIX + Base64.encodeToString(packed, Base64.NO_WRAP)
+        }.getOrDefault(clean)
+    }
+
+    fun unseal(stored: String): String {
+        if (stored.isBlank()) return ""
+        if (!stored.startsWith(PREFIX)) return stored
+        val key = getOrCreateKey() ?: return ""
+        return runCatching {
+            val packed = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
+            if (packed.size <= 12) return ""
+            val iv = packed.copyOfRange(0, 12)
+            val body = packed.copyOfRange(12, packed.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.doFinal(body).toString(Charsets.UTF_8)
+        }.getOrDefault("")
+    }
+}
 
 class AgentPreferences(context: Context) {
     private val store = context.getSharedPreferences("agent", Context.MODE_PRIVATE)
@@ -66,8 +127,11 @@ class AgentPreferences(context: Context) {
         get() = store.getString("remoteLlmModel", "llama3.2") ?: "llama3.2"
         set(value) { store.edit().putString("remoteLlmModel", value).apply(); notifyChanged() }
     var remoteLlmApiKey: String
-        get() = store.getString("remoteLlmApiKey", "").orEmpty()
-        set(value) { store.edit().putString("remoteLlmApiKey", value).apply(); notifyChanged() }
+        get() = ApiKeyVault.unseal(store.getString("remoteLlmApiKey", "").orEmpty())
+        set(value) { store.edit().putString("remoteLlmApiKey", ApiKeyVault.seal(value)).apply(); notifyChanged() }
+    var remoteLlmTimeoutSec: Int
+        get() = store.getInt("remoteLlmTimeoutSec", 15).coerceIn(5, 60)
+        set(value) { store.edit().putInt("remoteLlmTimeoutSec", value.coerceIn(5, 60)).apply(); notifyChanged() }
     var mcpServersRaw: String
         get() = store.getString("mcpServersRaw", "").orEmpty()
         set(value) { store.edit().putString("mcpServersRaw", value).apply(); notifyChanged() }

@@ -138,4 +138,79 @@ class NetworkAndMcpTest {
         assertNull(registry.get("mcp.localbox.search_docs"))
         assertNull(registry.get("mcp.localbox.delete_file"))
     }
+
+    @Test
+    fun dnsRebindingBlockedAndOfflineModeZeroDnsCallsAndLoopbackPlainHttpWorks() = runBlocking {
+        var dnsCalls = 0
+        var mode = NetworkMode.OFFLINE_ONLY
+        val fakeDns: (String) -> List<java.net.InetAddress> = { host ->
+            dnsCalls++
+            when (host) {
+                "rebinding.local" -> listOf(java.net.InetAddress.getByAddress(byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34)))
+                "ok.local" -> listOf(java.net.InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1.toByte(), 42)))
+                else -> listOf(java.net.InetAddress.getByName(host))
+            }
+        }
+        val gate = NetworkPolicyGate(
+            configProvider = { NetworkPolicyConfig(mode = mode, privacyMode = false) },
+            dnsResolver = fakeDns
+        )
+
+        // 1. OFFLINE_ONLY performs zero DNS lookups
+        try {
+            gate.authorizeAndResolve(HttpRequestSpec("http://ok.local:11434/v1/models"))
+            fail("Expected OFFLINE_ONLY block")
+        } catch (_: NetworkBlockedException) {}
+        assertEquals(0, dnsCalls)
+
+        // 2. DNS rebinding (.local resolving to public IP) must be blocked in LOCAL_LAN_ONLY
+        mode = NetworkMode.LOCAL_LAN_ONLY
+        try {
+            gate.authorizeAndResolve(HttpRequestSpec("http://rebinding.local:11434/v1/models"))
+            fail("Expected DNS rebinding block")
+        } catch (e: NetworkBlockedException) {
+            assertTrue(e.message!!.contains("DNS rebinding"))
+        }
+        assertEquals(1, dnsCalls)
+
+        // 3. Private resolved IP passes cleanly
+        val authorized = gate.authorizeAndResolve(HttpRequestSpec("http://ok.local:11434/v1/models"))
+        assertNotNull(authorized.resolvedLanAddress)
+
+        // 4. Real local HTTP socket works through SafeHttpClient + UrlConnectionHttpTransport
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            val port = server.localPort
+            val serverThread = Thread {
+                server.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val body = """{"data":[{"id":"llama3.2"}]}"""
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                    sock.getOutputStream().flush()
+                }
+            }
+            serverThread.start()
+
+            val liveGate = NetworkPolicyGate(
+                configProvider = { NetworkPolicyConfig(mode = NetworkMode.LOCAL_LAN_ONLY) }
+            )
+            val provider = RemoteLlmProvider(
+                endpointUrlProvider = { "http://127.0.0.1:$port/v1" },
+                apiKeyProvider = { "" },
+                modelNameProvider = { "llama3.2" },
+                httpClient = SafeHttpClient(liveGate)
+            )
+            assertEquals("http://127.0.0.1:$port/v1/models", provider.modelsHealthUrl())
+            assertEquals("http://127.0.0.1:$port/v1/chat/completions", provider.chatCompletionsUrl())
+            val health = provider.testConnection()
+            assertTrue(health.ok)
+            assertEquals("LAN LLM Active", health.statusLabel)
+            assertEquals(1, health.modelCount)
+            serverThread.join(2000)
+        }
+    }
 }

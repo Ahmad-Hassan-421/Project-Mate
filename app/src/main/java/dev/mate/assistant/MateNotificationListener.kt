@@ -50,6 +50,8 @@ class MateNotificationListener : NotificationListenerService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     @Volatile private var lastMutedLogAt = 0L
     @Volatile private var lastMutedKey = ""
+    @Volatile private var lastNotifTriggerAt = 0L
+    @Volatile private var lastNotifTriggerKey = ""
 
     override fun onListenerConnected() {
         active = this
@@ -171,8 +173,16 @@ class MateNotificationListener : NotificationListenerService() {
             logRecordOnce(app, "Phone", bannedPhone, "Muted message notification")
             return
         }
-        if (!sbn.isOngoing && !AppAccessPolicy.blocksPackage(sbn.packageName) && (title.isNotBlank() || text.isNotBlank())) {
-            app.triggerBus.onNotificationPosted(sbn.packageName, title, text)
+        if (!sbn.isOngoing && !AppAccessPolicy.blocksPackage(sbn.packageName) &&
+            !app.preferences.privacyMode && (title.isNotBlank() || text.isNotBlank())
+        ) {
+            val now = SystemClock.elapsedRealtime()
+            val sig = "${sbn.packageName}|$title|${text.take(80)}"
+            if (sig != lastNotifTriggerKey || now - lastNotifTriggerAt >= 15_000L) {
+                lastNotifTriggerKey = sig
+                lastNotifTriggerAt = now
+                app.triggerBus.onNotificationPosted(sbn.packageName, title, text)
+            }
         }
     }
 

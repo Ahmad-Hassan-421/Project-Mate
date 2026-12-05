@@ -454,7 +454,8 @@ internal object MateToolRegistrar {
                 cmd,
                 ctx.fromVoice,
                 scheduledRunId = ctx.scheduledRunId,
-                conversationApp = if (ctx.scheduledRunId != null) null else ctx.recentApp
+                conversationApp = if (ctx.scheduledRunId != null) null else ctx.recentApp,
+                preApproved = (ctx.extras["dagApproved"] as? Boolean) == true
             ).toToolResult()
         }
     }

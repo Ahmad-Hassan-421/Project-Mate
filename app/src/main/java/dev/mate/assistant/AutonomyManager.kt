@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import dev.mate.commands.Reply
 import dev.mate.dag.DagGraphStatus
 import dev.mate.tools.JsonCodec
@@ -121,14 +122,23 @@ internal class AutonomyManager(private val app: MateApp) {
     }
 
     suspend fun resolveApproval(approvalId: Long, action: String): Reply {
-        val req = dao.findApproval(approvalId) ?: return Reply("Approval request not found.", false)
-        if (req.status != "PENDING") return Reply("Approval already resolved (${req.status}).")
+        val (reply, _) = resolveApprovalAndAwaitDag(approvalId, action, awaitDag = false)
+        return reply
+    }
+
+    suspend fun resolveApprovalAndAwaitDag(
+        approvalId: Long,
+        action: String,
+        awaitDag: Boolean = true
+    ): Pair<Reply, dev.mate.dag.DagExecutionResult?> {
+        val req = dao.findApproval(approvalId) ?: return Reply("Approval request not found.", false) to null
+        if (req.status != "PENDING") return Reply("Approval already resolved (${req.status}).") to null
         val now = System.currentTimeMillis()
         if (req.expiresAtMs <= now) {
             dao.resolveApprovalStatus(approvalId, "EXPIRED", now)
             cancelApprovalNotification(approvalId)
             recordAudit(req.toolId, "Expired approval: ${req.title}", req.riskTier, "EXPIRED", "Expired")
-            return Reply("Approval request expired.", false)
+            return Reply("Approval request expired.", false) to null
         }
 
         val normalizedAction = action.uppercase()
@@ -153,15 +163,29 @@ internal class AutonomyManager(private val app: MateApp) {
             outcomeStatus = if (approved) "Approved" else "Rejected"
         )
 
+        var dagResult: dev.mate.dag.DagExecutionResult? = null
         if (req.graphId.isNotBlank() && req.nodeId.isNotBlank()) {
-            scope.launch(Dispatchers.Main.immediate) {
-                val res = app.orchestrator.resolveDagApproval(req.graphId, req.nodeId, approved)
-                if (res != null && res.status == DagGraphStatus.SUCCEEDED) {
-                    ReminderScheduler.notifyUser(app, (80000 + approvalId).toInt(), "Mate completed task", res.summary)
+            if (awaitDag) {
+                dagResult = resumeGraphAndNotify(req, approvalId, approved)
+            } else {
+                scope.launch(Dispatchers.Main.immediate) {
+                    resumeGraphAndNotify(req, approvalId, approved)
                 }
             }
         }
-        return Reply(if (approved) "Approved: ${req.title}." else "Rejected: ${req.title}.", approved)
+        return Reply(if (approved) "Approved: ${req.title}." else "Rejected: ${req.title}.", approved) to dagResult
+    }
+
+    private suspend fun resumeGraphAndNotify(
+        req: ApprovalRequestEntity,
+        approvalId: Long,
+        approved: Boolean
+    ): dev.mate.dag.DagExecutionResult? {
+        val res = app.orchestrator.resolveDagApproval(req.graphId, req.nodeId, approved)
+        if (res != null && res.status == DagGraphStatus.SUCCEEDED) {
+            ReminderScheduler.notifyUser(app, (80000 + approvalId).toInt(), "Mate completed task", res.summary)
+        }
+        return res
     }
 
     suspend fun expireTimedOutApprovals(nowMs: Long = System.currentTimeMillis()): Int {
@@ -323,12 +347,14 @@ internal class AutonomyManager(private val app: MateApp) {
 
     private fun actionPendingIntent(approvalId: Long, action: String, reqCode: Int): PendingIntent {
         val intent = Intent(app, ApprovalActionReceiver::class.java)
+            .setPackage(app.packageName)
             .setAction(ApprovalActionReceiver.ACTION_RESOLVE)
+            .setData(Uri.parse("mate://approval/$approvalId/$action"))
             .putExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID, approvalId)
             .putExtra(ApprovalActionReceiver.EXTRA_DECISION, action)
         return PendingIntent.getBroadcast(
             app,
-            reqCode,
+            ((approvalId % 100_000L) * 10L + (reqCode % 10)).toInt(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
