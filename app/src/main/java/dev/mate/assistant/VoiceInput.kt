@@ -12,15 +12,20 @@ import kotlinx.coroutines.*
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 
 @Composable
-fun VoiceInput(enabled: Boolean, onCommand: (String) -> Unit) {
+fun VoiceInput(enabled: Boolean, compact: Boolean = false, onCommand: (String) -> Unit) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val latest by rememberUpdatedState(onCommand)
@@ -77,17 +82,61 @@ fun VoiceInput(enabled: Boolean, onCommand: (String) -> Unit) {
             ownerJob.complete()
         }
     }
-    Row {
-        if (listening) TextButton(onClick = { stop() }) { Text("Stop listening") }
-        else {
-            TextButton(enabled = enabled, onClick = {
-                permission.launch(Manifest.permission.RECORD_AUDIO)
-            }) { Text("Speak") }
+    if (compact) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (listening) {
+                FilledTonalButton(
+                    onClick = { stop() },
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MateCoral.copy(alpha = 0.22f),
+                        contentColor = MateCoral
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.heightIn(min = 34.dp)
+                ) { Text("Stop", maxLines = 1) }
+            } else {
+                FilledTonalButton(
+                    enabled = enabled,
+                    onClick = { permission.launch(Manifest.permission.RECORD_AUDIO) },
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MateSurfaceHigh,
+                        contentColor = MateCyan
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.heightIn(min = 34.dp)
+                ) { Text("Speak", maxLines = 1) }
+            }
+            val liveNote = when {
+                !app.preferences.privacyMode && heard.isNotEmpty() -> heard
+                status.isNotEmpty() -> status
+                !enabled && BroVoiceService.enabled.collectAsState().value -> "Wake listening…"
+                else -> ""
+            }
+            if (liveNote.isNotEmpty()) {
+                Text(
+                    liveNote,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MateCyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
+    } else {
+        Row {
+            if (listening) TextButton(onClick = { stop() }) { Text("Stop listening") }
+            else {
+                TextButton(enabled = enabled, onClick = {
+                    permission.launch(Manifest.permission.RECORD_AUDIO)
+                }) { Text("Speak") }
+            }
+        }
+        if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.labelMedium)
+        else if (!enabled && BroVoiceService.enabled.collectAsState().value) Text("Voice activation is listening.", style = MaterialTheme.typography.labelSmall)
+        if (!app.preferences.privacyMode && heard.isNotEmpty()) Text(heard, style = MaterialTheme.typography.labelMedium)
     }
-    if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.labelMedium)
-    else if (!enabled && BroVoiceService.enabled.collectAsState().value) Text("Voice activation is listening.", style = MaterialTheme.typography.labelSmall)
-    if (!app.preferences.privacyMode && heard.isNotEmpty()) Text(heard, style = MaterialTheme.typography.labelMedium)
 }
 
 internal class VoiceSession(private val context: Context) {

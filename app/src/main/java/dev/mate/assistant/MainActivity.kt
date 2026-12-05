@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -23,6 +24,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.mate.commands.HistoryPeriod
@@ -93,6 +97,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MateDotShell(model: MateModel = viewModel()) {
     val rows by model.exchanges.collectAsState()
@@ -210,41 +215,64 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
             if (destination == "Pulse") {
                 val netStatus = remember(prefRevision) { app.network.statusBadge() }
                 val privacyOn = remember(prefRevision) { app.preferences.privacyMode }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    MatePresenceOrb(
-                        executionState = execTelemetry,
-                        listening = listening,
-                        pendingApprovals = pendingApprovals.size,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Surface(
-                        color = if (privacyOn) MateCoral.copy(alpha = 0.2f) else MateSurfaceHigh,
-                        shape = RoundedCornerShape(50),
-                        modifier = Modifier.testTag("network_status_badge")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            if (privacyOn) "Privacy ON" else netStatus,
-                            Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (privacyOn) MateCoral else MateCyan
+                        MatePresenceOrb(
+                            executionState = execTelemetry,
+                            listening = listening,
+                            pendingApprovals = pendingApprovals.size,
+                            modifier = Modifier.weight(1f)
                         )
-                    }
-                    VoiceToggle()
-                    Box {
-                        IconButton(onClick = { menu = true }, modifier = Modifier.semantics { contentDescription = "Delete chat history" }) {
-                            Text("⋮", style = MaterialTheme.typography.titleLarge)
+                        Surface(
+                            color = if (privacyOn) MateCoral.copy(alpha = 0.2f) else MateSurfaceHigh,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, (if (privacyOn) MateCoral else MateCyan).copy(alpha = 0.28f)),
+                            modifier = Modifier.testTag("network_status_badge")
+                        ) {
+                            Text(
+                                if (privacyOn) "Privacy ON" else netStatus,
+                                Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (privacyOn) MateCoral else MateCyan,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            DropdownMenuItem(text = { Text("New chat") }, onClick = { menu = false; thread = UUID.randomUUID().toString(); input = "" })
-                            DropdownMenuItem(text = { Text("Generate briefing") }, onClick = {
-                                menu = false
-                                scope.launch { app.missions.generateBriefingIfDue("QUIET_DIGEST") }
-                            })
-                            HistoryPeriod.values().forEach { p -> DropdownMenuItem(text = { Text(p.label) }, onClick = { menu = false; confirm = p }) }
+                        Box {
+                            IconButton(
+                                onClick = { menu = true },
+                                modifier = Modifier.size(36.dp).semantics { contentDescription = "Delete chat history" }
+                            ) {
+                                Text("⋮", style = MaterialTheme.typography.titleLarge)
+                            }
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                DropdownMenuItem(text = { Text("New chat") }, onClick = { menu = false; thread = UUID.randomUUID().toString(); input = "" })
+                                DropdownMenuItem(text = { Text("Generate briefing") }, onClick = {
+                                    menu = false
+                                    scope.launch { app.missions.generateBriefingIfDue("QUIET_DIGEST") }
+                                })
+                                HistoryPeriod.values().forEach { p -> DropdownMenuItem(text = { Text(p.label) }, onClick = { menu = false; confirm = p }) }
+                            }
+                        }
+                        IconButton(
+                            onClick = { destination = "Settings" },
+                            modifier = Modifier.size(36.dp).semantics { contentDescription = "Mate settings" }
+                        ) {
+                            Text("⚙", color = MateCyan, style = MaterialTheme.typography.titleLarge)
                         }
                     }
-                    IconButton(onClick = { destination = "Settings" }, modifier = Modifier.semantics { contentDescription = "Mate settings" }) {
-                        Text("⚙", color = MateCyan, style = MaterialTheme.typography.headlineSmall)
+                    Surface(
+                        color = MateSlate,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, MateSurfaceHigh),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        VoiceToggle(compact = true)
                     }
                 }
             } else if (destination in setOf("Missions", "Mind")) {
@@ -320,24 +348,74 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                             ProactiveSuggestionCard(sug) { scope.launch { app.missions.acceptSuggestion(sug) } }
                         }
                         if (messages.isEmpty()) item {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
-                                Text("Pulse", style = MaterialTheme.typography.headlineSmall)
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+                            ) {
+                                Surface(
+                                    color = MateSlate.copy(alpha = 0.85f),
+                                    shape = RoundedCornerShape(20.dp),
+                                    border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.16f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 18.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        PulseHeroOrb(
+                                            executionState = execTelemetry,
+                                            listening = listening,
+                                            pendingApprovals = pendingApprovals.size
+                                        )
+                                        Text(
+                                            "What can I handle?",
+                                            style = MaterialTheme.typography.titleLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            textAlign = TextAlign.Center
+                                        )
+                                        Text(
+                                            "Private offline intelligence for device tools, workflows, and Quiet Guard.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                }
                                 Text(
-                                    "Auton 2.0 hybrid intelligence — fast reflex tools, deliberative ReAct, resumable DAGs, and Quiet Guard.",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    "Quick actions",
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                listOf(
-                                    "What time is it?",
-                                    "Check battery",
-                                    "What is 25% of 480?",
-                                    "Open WhatsApp and message Mama hello at 3:00 pm"
-                                ).forEach { suggestion ->
-                                    OutlinedButton(
-                                        onClick = { model.submit(activity, thread, suggestion) {} },
-                                        enabled = !busy,
-                                        shape = RoundedCornerShape(12.dp)
-                                    ) { Text(suggestion) }
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    listOf(
+                                        "What time is it?" to "What time is it?",
+                                        "Check battery" to "Check battery",
+                                        "25% of 480" to "What is 25% of 480?",
+                                        "Flashlight on" to "Turn on flashlight",
+                                        "Show notifications" to "Read notifications",
+                                        "Message Mama at 3 pm" to "Open WhatsApp and message Mama hello at 3:00 pm"
+                                    ).forEach { (label, prompt) ->
+                                        Surface(
+                                            onClick = { model.submit(activity, thread, prompt) {} },
+                                            enabled = !busy,
+                                            shape = RoundedCornerShape(50),
+                                            color = MateSurfaceHigh,
+                                            border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.22f))
+                                        ) {
+                                            Text(
+                                                label,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -352,26 +430,58 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                     }
 
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) { VoiceInput(!busy && !activation) { model.submit(activity, thread, it) {} } }
-                        TextButton(onClick = { setup = true }) { Text("Screen controls") }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = input,
-                            onValueChange = { input = it.take(300) },
-                            label = { Text("Ask Mate") },
-                            modifier = Modifier.weight(1f).testTag("pulse_input"),
-                            enabled = !busy,
-                            maxLines = 3,
-                            shape = RoundedCornerShape(14.dp)
-                        )
-                        Button(
-                            onClick = { model.submit(activity, thread, input) { input = "" } },
-                            enabled = !busy && input.isNotBlank(),
-                            modifier = Modifier.testTag("pulse_send"),
-                            shape = RoundedCornerShape(14.dp)
-                        ) { Text(if (busy) "…" else "Send") }
+                    Surface(
+                        color = MateSlate,
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, MateSurfaceHigh),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = input,
+                                onValueChange = { input = it.take(300) },
+                                placeholder = { Text("Ask Mate anything…") },
+                                modifier = Modifier.fillMaxWidth().testTag("pulse_input"),
+                                enabled = !busy,
+                                maxLines = 3,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = Color.Transparent,
+                                    unfocusedBorderColor = Color.Transparent,
+                                    disabledBorderColor = Color.Transparent,
+                                    focusedContainerColor = Color.Transparent,
+                                    unfocusedContainerColor = Color.Transparent,
+                                    disabledContainerColor = Color.Transparent
+                                )
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                VoiceInput(!busy && !activation, compact = true) { model.submit(activity, thread, it) {} }
+                                FilledTonalButton(
+                                    onClick = { setup = true },
+                                    shape = RoundedCornerShape(50),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = MateSurfaceHigh,
+                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.heightIn(min = 34.dp)
+                                ) { Text("Controls", maxLines = 1) }
+                                Spacer(Modifier.weight(1f))
+                                Button(
+                                    onClick = { model.submit(activity, thread, input) { input = "" } },
+                                    enabled = !busy && input.isNotBlank(),
+                                    modifier = Modifier.testTag("pulse_send").heightIn(min = 36.dp),
+                                    shape = RoundedCornerShape(50),
+                                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)
+                                ) { Text(if (busy) "…" else "Send") }
+                            }
+                        }
                     }
                 }
             }

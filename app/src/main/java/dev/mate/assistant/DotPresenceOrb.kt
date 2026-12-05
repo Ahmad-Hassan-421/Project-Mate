@@ -15,6 +15,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mate.proactive.MissionSuggestion
 import dev.mate.tools.AutonExecutionState
@@ -84,22 +85,83 @@ internal fun MatePresenceOrb(
             .testTag("mate_presence_orb")
             .semantics { contentDescription = "Mate presence: $statusText" },
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Canvas(modifier = Modifier.size(26.dp)) {
+        Canvas(modifier = Modifier.size(28.dp)) {
             val radius = (size.minDimension / 2f) * pulse
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(targetColor, targetColor.copy(alpha = 0.18f), Color.Transparent)
+                    colors = listOf(targetColor, targetColor.copy(alpha = 0.22f), Color.Transparent)
                 ),
                 radius = radius
             )
             drawCircle(color = targetColor, radius = radius * 0.48f)
         }
-        Column {
-            Text("MATE · Auton 2.0", style = MaterialTheme.typography.labelSmall, color = targetColor)
-            Text(statusText, style = MaterialTheme.typography.labelMedium)
+        Column(modifier = Modifier.weight(1f, fill = false)) {
+            Text(
+                "MATE · Auton 2.0",
+                style = MaterialTheme.typography.labelSmall,
+                color = targetColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                statusText,
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
         }
+    }
+}
+
+/**
+ * Centered ambient orb for the empty Pulse state, keeping GPU work minimal while
+ * giving the home screen a clear focal anchor.
+ */
+@Composable
+internal fun PulseHeroOrb(
+    executionState: AutonExecutionState,
+    listening: Boolean,
+    pendingApprovals: Int,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val reducedMotion = remember(context) {
+        Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    }
+    val glowColor = when {
+        pendingApprovals > 0 -> MateAmber
+        listening -> MateMint
+        executionState is AutonExecutionState.Failed -> MateCoral
+        else -> MateCyan
+    }
+    val pulse = if (reducedMotion) {
+        0.92f
+    } else {
+        val transition = rememberInfiniteTransition(label = "pulse_hero_orb")
+        val anim by transition.animateFloat(
+            initialValue = 0.84f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(2600, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "hero_pulse"
+        )
+        anim
+    }
+    Canvas(modifier = modifier.size(56.dp)) {
+        val outer = (size.minDimension / 2f) * pulse
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(glowColor.copy(alpha = 0.42f), glowColor.copy(alpha = 0.10f), Color.Transparent)
+            ),
+            radius = outer
+        )
+        drawCircle(color = glowColor, radius = outer * 0.34f)
     }
 }
 
