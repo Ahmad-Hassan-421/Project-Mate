@@ -1,5 +1,8 @@
 package dev.mate.assistant
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -12,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -54,6 +58,26 @@ internal fun MindHubScreen(
     var toolsSubPage by remember { mutableStateOf("Overview") } // Overview | Explorer | Chats | Activity
     var noteDraft by remember { mutableStateOf("") }
     var chatSearch by remember { mutableStateOf("") }
+    var backupMode by remember { mutableStateOf<String?>(null) } // "EXPORT" | "IMPORT"
+    var pendingUri by remember { mutableStateOf<Uri?>(null) }
+    var passphrase by remember { mutableStateOf("") }
+    var includeRedacted by remember { mutableStateOf(false) }
+    var backupStatus by remember { mutableStateOf<String?>(null) }
+
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri != null) {
+            pendingUri = uri
+            passphrase = ""
+            backupMode = "EXPORT"
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            pendingUri = uri
+            passphrase = ""
+            backupMode = "IMPORT"
+        }
+    }
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -228,6 +252,30 @@ internal fun MindHubScreen(
                             }
                         }
                         item {
+                            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Encrypted Brain Backup (.matebackup)", style = MaterialTheme.typography.titleSmall, color = MateCyan)
+                                    Text(
+                                        "Export or restore memories, commitments, missions, trust rules, notes, routines, aliases, and Quiet Guard with AES-256-GCM.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = { exportLauncher.launch("mate-brain-backup.matebackup") },
+                                            modifier = Modifier.testTag("brain_export_btn")
+                                        ) { Text("Export") }
+                                        OutlinedButton(
+                                            onClick = { importLauncher.launch(arrayOf("*/*")) },
+                                            modifier = Modifier.testTag("brain_import_btn")
+                                        ) { Text("Restore") }
+                                    }
+                                    backupStatus?.let { msg ->
+                                        Text(msg, style = MaterialTheme.typography.labelMedium, color = MateMint)
+                                    }
+                                }
+                            }
+                        }
+                        item {
                             MindTile("Settings, Trust Rules & Network", "Voice, Privacy Mode, T2 Rules, LAN LLM & MCP", onOpenSettings)
                         }
                         item {
@@ -261,6 +309,70 @@ internal fun MindHubScreen(
                     }
                 }
             }
+        }
+
+        if (backupMode != null && pendingUri != null) {
+            val isExport = backupMode == "EXPORT"
+            AlertDialog(
+                onDismissRequest = { backupMode = null; pendingUri = null },
+                title = { Text(if (isExport) "Encrypt Brain Backup" else "Restore Brain Backup") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            if (isExport) "Enter a passphrase (at least 6 characters) to encrypt this snapshot with AES-256-GCM."
+                            else "Enter the passphrase used to encrypt this .matebackup file.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        OutlinedTextField(
+                            value = passphrase,
+                            onValueChange = { passphrase = it },
+                            label = { Text("Passphrase") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (isExport) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = includeRedacted, onCheckedChange = { includeRedacted = it })
+                                Text("Include privacy-redacted entries", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = passphrase.length >= 6,
+                        onClick = {
+                            val targetUri = pendingUri ?: return@Button
+                            val secret = passphrase
+                            val exportMode = isExport
+                            val withRedacted = includeRedacted
+                            backupMode = null
+                            pendingUri = null
+                            passphrase = ""
+                            scope.launch {
+                                val manager = BrainBackupManager(app)
+                                val res = runCatching {
+                                    if (exportMode) manager.exportToUri(targetUri, secret, withRedacted)
+                                    else manager.importFromUri(targetUri, secret)
+                                }
+                                backupStatus = res.fold(
+                                    onSuccess = { st ->
+                                        if (exportMode) "Exported ${st.total} items safely (.matebackup)."
+                                        else "Restored ${st.total} items transactionally."
+                                    },
+                                    onFailure = { e -> e.message ?: "Backup operation failed." }
+                                )
+                            }
+                        }
+                    ) { Text(if (isExport) "Encrypt & Save" else "Decrypt & Restore") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { backupMode = null; pendingUri = null; passphrase = "" }) {
+                        Text("Cancel")
+                    }
+                }
+            )
         }
     }
 }

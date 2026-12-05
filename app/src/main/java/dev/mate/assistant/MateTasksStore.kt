@@ -321,6 +321,9 @@ interface TasksDao {
     @Query("SELECT * FROM notes ORDER BY createdAt DESC")
     suspend fun allNotes(): List<NoteEntity>
 
+    @Query("DELETE FROM notes")
+    suspend fun clearNotes()
+
     @Insert
     suspend fun insertNote(note: NoteEntity): Long
 
@@ -333,6 +336,9 @@ interface TasksDao {
 
     @Query("SELECT * FROM routines ORDER BY name ASC")
     suspend fun allRoutines(): List<RoutineEntity>
+
+    @Query("DELETE FROM routines")
+    suspend fun clearRoutines()
 
     @Insert
     suspend fun insertRoutine(routine: RoutineEntity): Long
@@ -381,6 +387,9 @@ interface TasksDao {
     @Query("SELECT * FROM banned_people")
     suspend fun allBannedPeople(): List<BannedPersonEntity>
 
+    @Query("DELETE FROM banned_people")
+    suspend fun clearBannedPeople()
+
     @Insert
     suspend fun insertBannedPerson(person: BannedPersonEntity): Long
 
@@ -389,6 +398,9 @@ interface TasksDao {
 
     @Query("SELECT * FROM banned_call_records ORDER BY createdAt DESC")
     fun observeBannedCallRecords(): Flow<List<BannedCallRecordEntity>>
+
+    @Query("SELECT * FROM banned_call_records ORDER BY createdAt DESC")
+    suspend fun allBannedCallRecords(): List<BannedCallRecordEntity>
 
     @Insert
     suspend fun insertBannedCallRecord(record: BannedCallRecordEntity): Long
@@ -422,6 +434,9 @@ interface TasksDao {
     @Query("SELECT * FROM memory_chunks WHERE privacyRedacted = 0 ORDER BY lastAccessedAt DESC LIMIT :limit")
     suspend fun recentMemoryChunks(limit: Int = 250): List<MemoryChunkEntity>
 
+    @Query("SELECT * FROM memory_chunks ORDER BY updatedAt ASC")
+    suspend fun allMemoryChunks(): List<MemoryChunkEntity>
+
     @Query("SELECT * FROM memory_chunks WHERE type = :type AND privacyRedacted = 0 ORDER BY updatedAt DESC")
     suspend fun memoryChunksByType(type: String): List<MemoryChunkEntity>
 
@@ -453,6 +468,12 @@ interface TasksDao {
     @Query("SELECT * FROM entity_nodes ORDER BY updatedAt DESC LIMIT 200")
     fun observeEntities(): Flow<List<EntityNodeEntity>>
 
+    @Query("SELECT * FROM entity_nodes ORDER BY updatedAt ASC")
+    suspend fun allEntities(): List<EntityNodeEntity>
+
+    @Query("DELETE FROM entity_nodes")
+    suspend fun clearEntities()
+
     @Insert
     suspend fun insertEntity(entity: EntityNodeEntity): Long
 
@@ -464,6 +485,12 @@ interface TasksDao {
 
     @Query("SELECT * FROM commitments WHERE status IN ('OPEN', 'SNOOZED') ORDER BY CASE WHEN dueAt > 0 THEN dueAt ELSE 9223372036854775807 END ASC")
     suspend fun activeCommitments(): List<CommitmentEntity>
+
+    @Query("SELECT * FROM commitments ORDER BY createdAt ASC")
+    suspend fun allCommitments(): List<CommitmentEntity>
+
+    @Query("DELETE FROM commitments")
+    suspend fun clearCommitments()
 
     @Query("SELECT * FROM commitments WHERE status = 'OPEN' AND dueAt > 0 AND dueAt <= :beforeMs")
     suspend fun overdueCommitments(beforeMs: Long): List<CommitmentEntity>
@@ -529,6 +556,12 @@ interface TasksDao {
     @Query("SELECT * FROM trust_rules WHERE enabled = 1")
     suspend fun activeTrustRules(): List<TrustRuleEntity>
 
+    @Query("SELECT * FROM trust_rules ORDER BY createdAt ASC")
+    suspend fun allTrustRules(): List<TrustRuleEntity>
+
+    @Query("DELETE FROM trust_rules")
+    suspend fun clearTrustRules()
+
     @Query("SELECT * FROM trust_rules WHERE toolId = :toolId AND scopePattern = :scopePattern LIMIT 1")
     suspend fun findTrustRule(toolId: String, scopePattern: String): TrustRuleEntity?
 
@@ -586,6 +619,12 @@ interface TasksDao {
 
     @Query("SELECT * FROM missions WHERE status = 'ACTIVE'")
     suspend fun activeMissions(): List<MissionEntity>
+
+    @Query("SELECT * FROM missions ORDER BY createdAt ASC")
+    suspend fun allMissions(): List<MissionEntity>
+
+    @Query("DELETE FROM missions")
+    suspend fun clearMissions()
 
     @Insert
     suspend fun insertMission(mission: MissionEntity): Long

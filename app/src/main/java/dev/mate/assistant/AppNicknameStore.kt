@@ -18,5 +18,21 @@ internal class AppNicknameStore(context: Context) {
     fun aliases(packageName: String): List<String> =
         store.getStringSet(packageName, emptySet())?.toList().orEmpty()
 
+    fun exportAll(): Map<String, List<String>> = store.all.mapNotNull { (pkg, raw) ->
+        @Suppress("UNCHECKED_CAST")
+        val list = (raw as? Set<String>)?.sorted().orEmpty()
+        if (pkg.isBlank() || list.isEmpty()) null else pkg to list
+    }.toMap()
+
+    fun replaceAll(entries: Map<String, List<String>>) {
+        val ed = store.edit().clear()
+        entries.forEach { (pkg, aliases) ->
+            val clean = aliases.map { it.trim().lowercase(Locale.ROOT).take(40) }
+                .filter { it.isNotBlank() }.takeLast(6).toSet()
+            if (pkg.isNotBlank() && clean.isNotEmpty()) ed.putStringSet(pkg, clean)
+        }
+        ed.apply()
+    }
+
     fun clear() { store.edit().clear().apply() }
 }
