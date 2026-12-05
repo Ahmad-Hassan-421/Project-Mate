@@ -3,6 +3,14 @@ package dev.mate.network
 import dev.mate.tools.*
 import java.util.concurrent.ConcurrentHashMap
 
+data class LanHealthResult(
+    val ok: Boolean,
+    val statusLabel: String,
+    val latencyMs: Long,
+    val modelCount: Int = 0,
+    val detail: String
+)
+
 /**
  * OpenAI-compatible LAN / BYOK inference provider routed strictly through [SafeHttpClient].
  * Plugs into [LlmInferenceProvider] and seamlessly falls back to on-device SLM/heuristic when offline.
@@ -11,11 +19,12 @@ class RemoteLlmProvider(
     private val endpointUrlProvider: () -> String,
     private val apiKeyProvider: () -> String,
     private val modelNameProvider: () -> String,
-    private val httpClient: SafeHttpClient
+    private val httpClient: SafeHttpClient,
+    private val timeoutMsProvider: () -> Int = { 15_000 }
 ) : LlmInferenceProvider {
     override val id: String = "remote-openai-compatible"
     override val displayName: String
-        get() = "Remote LLM (${modelNameProvider().ifBlank { "LAN" }})"
+        get() = "LAN LLM (${modelNameProvider().ifBlank { "llama3.2" }})"
 
     override val isAvailable: Boolean
         get() {
@@ -23,10 +32,73 @@ class RemoteLlmProvider(
             return url.isNotBlank() && httpClient.gate.canAttempt(url)
         }
 
-    override suspend fun generate(request: LlmCompletionRequest): Result<String> = runCatching {
+    internal fun chatCompletionsUrl(): String {
         val base = endpointUrlProvider().trim().trimEnd('/')
         require(base.isNotBlank()) { "Remote LLM endpoint is not configured." }
-        val targetUrl = if (base.endsWith("/chat/completions")) base else "$base/v1/chat/completions"
+        return when {
+            base.endsWith("/chat/completions", ignoreCase = true) -> base
+            base.endsWith("/v1", ignoreCase = true) -> "$base/chat/completions"
+            else -> "$base/v1/chat/completions"
+        }
+    }
+
+    internal fun modelsHealthUrl(): String {
+        val base = endpointUrlProvider().trim().trimEnd('/')
+        require(base.isNotBlank()) { "Remote LLM endpoint is not configured." }
+        return when {
+            base.endsWith("/chat/completions", ignoreCase = true) -> base.removeSuffix("/chat/completions") + "/models"
+            base.endsWith("/models", ignoreCase = true) -> base
+            base.endsWith("/v1", ignoreCase = true) -> "$base/models"
+            else -> "$base/v1/models"
+        }
+    }
+
+    suspend fun testConnection(): LanHealthResult {
+        val start = System.currentTimeMillis()
+        val url = runCatching { modelsHealthUrl() }.getOrElse { e ->
+            return LanHealthResult(false, "On-Device Fallback", 0L, detail = e.message ?: "Configure LAN URL first.")
+        }
+        val headers = buildMap {
+            val key = apiKeyProvider().trim()
+            if (key.isNotBlank()) put("Authorization", "Bearer $key")
+        }
+        return try {
+            val resp = httpClient.execute(
+                HttpRequestSpec(
+                    url = url,
+                    method = "GET",
+                    headers = headers,
+                    toolId = "$id.health",
+                    timeoutMs = timeoutMsProvider().coerceIn(3_000, 60_000)
+                )
+            )
+            val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            if (resp.statusCode in 200..299) {
+                val root = JsonCodec.parseObject(resp.body).getOrNull()
+                val data = root?.get("data") as? List<*>
+                val count = data?.size ?: 0
+                LanHealthResult(
+                    ok = true,
+                    statusLabel = "LAN LLM Active",
+                    latencyMs = latency,
+                    modelCount = count,
+                    detail = if (count > 0) "Connected (${latency}ms · $count model(s) ready)" else "Connected (${latency}ms · healthy)"
+                )
+            } else {
+                LanHealthResult(false, "On-Device Fallback", latency, detail = "Server returned HTTP ${resp.statusCode}; using fallback.")
+            }
+        } catch (e: NetworkBlockedByPrivacyException) {
+            LanHealthResult(false, "On-Device Fallback", 0L, detail = e.message ?: "Blocked by Privacy Mode.")
+        } catch (e: NetworkBlockedException) {
+            LanHealthResult(false, "On-Device Fallback", 0L, detail = e.message ?: "Blocked by Network Mode.")
+        } catch (e: Exception) {
+            val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            LanHealthResult(false, "On-Device Fallback", latency, detail = "${e.message ?: "Unreachable"}; using on-device fallback.")
+        }
+    }
+
+    override suspend fun generate(request: LlmCompletionRequest): Result<String> = runCatching {
+        val targetUrl = chatCompletionsUrl()
 
         val payload = JsonCodec.encode(
             mapOf(
@@ -47,7 +119,8 @@ class RemoteLlmProvider(
                 method = "POST",
                 headers = headers,
                 body = payload,
-                toolId = id
+                toolId = id,
+                timeoutMs = timeoutMsProvider().coerceIn(3_000, 60_000)
             )
         )
         require(resp.statusCode in 200..299) { "Remote LLM HTTP ${resp.statusCode}" }

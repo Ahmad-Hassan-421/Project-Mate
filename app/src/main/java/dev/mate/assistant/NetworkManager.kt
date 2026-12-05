@@ -36,7 +36,8 @@ internal class NetworkManager(private val app: MateApp) {
         endpointUrlProvider = { app.preferences.remoteLlmEndpoint },
         apiKeyProvider = { app.preferences.remoteLlmApiKey },
         modelNameProvider = { app.preferences.remoteLlmModel },
-        httpClient = httpClient
+        httpClient = httpClient,
+        timeoutMsProvider = { app.preferences.remoteLlmTimeoutSec * 1000 }
     )
 
     val connectors by lazy { ConnectorRegistry(httpClient, app.auton.toolRegistry) }
