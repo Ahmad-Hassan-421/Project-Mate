@@ -26,7 +26,7 @@ class ApprovalActionReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                app.autonomy.resolveApproval(approvalId, decision)
+                app.autonomy.resolveApprovalAndAwaitDag(approvalId, decision, awaitDag = true)
             } finally {
                 pendingResult.finish()
             }

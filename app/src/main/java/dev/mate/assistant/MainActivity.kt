@@ -126,6 +126,17 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
     val graphsList by dao.observeGraphs().collectAsState(emptyList())
     val suggestions by app.missions.suggestions.collectAsState()
     val execTelemetry by app.auton.executionState.collectAsState()
+    var guardNeedsAttention by remember { mutableStateOf(SystemGuardHealth.evaluate(activity).needsAttention) }
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                guardNeedsAttention = SystemGuardHealth.evaluate(activity).needsAttention
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(showPreferences) {
         if (showPreferences) {
@@ -199,7 +210,7 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                         onClick = { destination = "Mind" },
                         modifier = Modifier.testTag("nav_mind"),
                         icon = { Text("❖") },
-                        label = { Text("Mind") }
+                        label = { Text(if (guardNeedsAttention) "Mind · !" else "Mind") }
                     )
                 }
             }

@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.UserManager
 import android.telecom.Call
 import android.telecom.CallScreeningService
 import android.telecom.TelecomManager
@@ -17,13 +18,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Screens incoming SIM calls in the background without disturbing active apps or games.
  * Requires Android's Call Screening role and call permissions granted by the user.
  */
 class MateCallScreeningService : CallScreeningService() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @SuppressLint("MissingPermission")
     override fun onScreenCall(callDetails: Call.Details) {
@@ -35,11 +37,18 @@ class MateCallScreeningService : CallScreeningService() {
             respondToCall(callDetails, CallResponse.Builder().build())
             return
         }
+        val unlocked = getSystemService(UserManager::class.java)?.isUserUnlocked != false
+        if (!unlocked) {
+            respondToCall(callDetails, CallResponse.Builder().build())
+            return
+        }
         val number = callDetails.handle?.schemeSpecificPart.orEmpty()
         scope.launch {
-            val banned = BannedPeopleManager(app).findBannedPhone(number)
+            val banned = runCatching { BannedPeopleManager(app).findBannedPhone(number) }.getOrNull()
             if (banned == null) {
-                respondToCall(callDetails, CallResponse.Builder().build())
+                withContext(Dispatchers.Main.immediate) {
+                    respondToCall(callDetails, CallResponse.Builder().build())
+                }
                 return@launch
             }
             BannedCallResponder.suppressVibrationTemporarily(app)
@@ -50,21 +59,25 @@ class MateCallScreeningService : CallScreeningService() {
                 .setSkipNotification(true)
                 .apply { if (Build.VERSION.SDK_INT >= 29) setSilenceCall(true) }
                 .build()
-            respondToCall(callDetails, response)
+            withContext(Dispatchers.Main.immediate) {
+                respondToCall(callDetails, response)
+            }
             if (!BannedCallResponder.shouldHandleCallEvent("phone:${banned.id}")) return@launch
             val smsSent = if (banned.autoAnswer) {
                 BannedCallResponder.sendSmsNotice(app, number.ifBlank { banned.identifier })
             } else {
                 false
             }
-            app.tasksStore.tasks().insertBannedCallRecord(
-                BannedCallRecordEntity(
-                    source = "Phone",
-                    personLabel = banned.displayName,
-                    identifier = banned.identifier,
-                    actionTaken = if (smsSent) "Blocked silently in background · Sent SMS ban notice" else "Blocked & muted silently in background"
+            runCatching {
+                app.tasksStore.tasks().insertBannedCallRecord(
+                    BannedCallRecordEntity(
+                        source = "Phone",
+                        personLabel = banned.displayName,
+                        identifier = banned.identifier,
+                        actionTaken = if (smsSent) "Blocked silently in background · Sent SMS ban notice" else "Blocked & muted silently in background"
+                    )
                 )
-            )
+            }
         }
     }
 

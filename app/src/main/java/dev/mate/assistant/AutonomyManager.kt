@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import dev.mate.commands.Reply
 import dev.mate.dag.DagGraphStatus
 import dev.mate.tools.JsonCodec
@@ -346,12 +347,14 @@ internal class AutonomyManager(private val app: MateApp) {
 
     private fun actionPendingIntent(approvalId: Long, action: String, reqCode: Int): PendingIntent {
         val intent = Intent(app, ApprovalActionReceiver::class.java)
+            .setPackage(app.packageName)
             .setAction(ApprovalActionReceiver.ACTION_RESOLVE)
+            .setData(Uri.parse("mate://approval/$approvalId/$action"))
             .putExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID, approvalId)
             .putExtra(ApprovalActionReceiver.EXTRA_DECISION, action)
         return PendingIntent.getBroadcast(
             app,
-            reqCode,
+            ((approvalId % 100_000L) * 10L + (reqCode % 10)).toInt(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )

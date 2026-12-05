@@ -66,6 +66,10 @@ internal class ContextTriggerBus(private val app: MateApp) {
             filter,
             ContextCompat.RECEIVER_EXPORTED
         )
+        ensurePeriodicSweepScheduled()
+    }
+
+    fun ensurePeriodicSweepScheduled() {
         runCatching {
             val req = PeriodicWorkRequestBuilder<ProactiveSweepWorker>(15, TimeUnit.MINUTES).build()
             WorkManager.getInstance(app).enqueueUniquePeriodicWork(

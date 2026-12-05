@@ -14,10 +14,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.time.Instant
@@ -69,6 +72,20 @@ internal fun MindHubScreen(
     var lanTimeoutSec by remember { mutableStateOf(app.preferences.remoteLlmTimeoutSec) }
     var lanHealth by remember { mutableStateOf<dev.mate.network.LanHealthResult?>(null) }
     var lanTesting by remember { mutableStateOf(false) }
+    var guardHealth by remember { mutableStateOf(SystemGuardHealth.evaluate(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                guardHealth = SystemGuardHealth.evaluate(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val roleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        guardHealth = SystemGuardHealth.evaluate(context)
+    }
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri != null) {
@@ -247,6 +264,52 @@ internal fun MindHubScreen(
                     val resHealth = remember(prefRevision) { app.resources.healthSummary() }
                     val toolCount = app.auton.toolRegistry.all().size
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        item {
+                            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("System Guard Health", style = MaterialTheme.typography.titleSmall, color = MateCyan)
+                                        Text(
+                                            if (guardHealth.needsAttention) "${guardHealth.issueCount} need setup" else "All active",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (guardHealth.needsAttention) MateAmber else MateMint
+                                        )
+                                    }
+                                    guardHealth.items.forEach { item ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(item.label, style = MaterialTheme.typography.labelLarge)
+                                                Text(item.detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                            if (item.healthy) {
+                                                Text("OK", style = MaterialTheme.typography.labelMedium, color = MateMint)
+                                            } else {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        val fix = SystemGuardHealth.fixIntent(context, item.id)
+                                                        if (item.id == HealthFixAction.CALL_SCREENING_ROLE) {
+                                                            runCatching { roleLauncher.launch(fix) }
+                                                        } else {
+                                                            runCatching { context.startActivity(fix) }
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                    modifier = Modifier.testTag("guard_fix_${item.id.name}")
+                                                ) { Text("Fix") }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         item {
                             Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
