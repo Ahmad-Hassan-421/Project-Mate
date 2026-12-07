@@ -56,5 +56,16 @@ internal object ScheduledPayload {
         else -> true
     }
 
+    fun hasOutgoingAction(commands: List<AgentCommand>): Boolean = commands.any {
+        it is AgentCommand.Communicate && it.kind == CommunicationKind.Message ||
+            it is AgentCommand.Notifications && it.action == "reply"
+    }
+
+    fun deadline(chain: ScheduledChainEntity): Long = when {
+        chain.expiresAtMs > 0 -> chain.expiresAtMs
+        hasOutgoingAction(decode(chain.stepsRaw)) -> chain.triggerAtMs + 15 * 60_000L
+        else -> 0L
+    }
+
     private fun JSONObject.optional(key: String): String? = if (isNull(key)) null else getString(key)
 }

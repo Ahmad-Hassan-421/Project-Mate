@@ -3,8 +3,12 @@ package dev.mate.dag
 import dev.mate.commands.AgentCommand
 import dev.mate.commands.AgentParser
 import dev.mate.commands.Command
+import dev.mate.commands.ExecutionOutcome
+import dev.mate.commands.MessageEvidence
 import dev.mate.commands.SessionMemory
 import dev.mate.tools.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -179,5 +183,228 @@ class DagExecutionEngineTest {
         assertEquals(DagGraphStatus.SUCCEEDED, resumed.status)
         assertFalse(log.any { it.startsWith("facts:") }) // n1 was NOT re-executed
         assertTrue(log.contains("note:Resumed at 12:00 PM"))
+    }
+
+    @Test
+    fun workflowPreservesUnresolvedOutcomesWithoutRetryingOrRunningDependents() = runBlocking {
+        val statuses = listOf(
+            ExecutionOutcome.AWAITING_APPROVAL, ExecutionOutcome.NEEDS_CLARIFICATION,
+            ExecutionOutcome.NEEDS_INPUT, ExecutionOutcome.PAUSED_UNLOCK, ExecutionOutcome.WAITING_PERMISSIONS,
+            ExecutionOutcome.WAITING_FOREGROUND, ExecutionOutcome.WAITING_NETWORK,
+            ExecutionOutcome.DISPATCH_REQUESTED, ExecutionOutcome.DISPATCH_UNVERIFIED,
+            ExecutionOutcome.OUTCOME_UNKNOWN, ExecutionOutcome.PARTIALLY_COMPLETED,
+            ExecutionOutcome.CANCELLED, ExecutionOutcome.EXPIRED, ExecutionOutcome.UNSUPPORTED
+        )
+        for (status in statuses) {
+            val log = mutableListOf<String>()
+            val store = InMemoryDagStoreAdapter()
+            val registry = testRegistry(callLog = log)
+            var attempts = 0
+            registry.register(outcomeTool {
+                attempts++
+                ToolResult(status, "First step: ${status.label}")
+            })
+            val engine = DagExecutionEngine(store, registry)
+            val graph = resultGraph()
+
+            assertEquals(status, engine.submitAndRun(graph, testCtx()).status)
+            val persisted = store.loadGraph(graph.graphId)!!
+            assertEquals(status, persisted.status)
+            assertEquals(status, persisted.nodes.first().status)
+            assertEquals(ExecutionOutcome.PENDING, persisted.nodes.last().status)
+            assertEquals(1, attempts)
+            assertTrue(log.isEmpty())
+        }
+    }
+
+    @Test
+    fun resolvingInputRequiresAnActualResultAndDoesNotReplayTheOriginalTool() = runBlocking {
+        val log = mutableListOf<String>()
+        val store = InMemoryDagStoreAdapter()
+        val registry = testRegistry(callLog = log)
+        var prompts = 0
+        registry.register(outcomeTool {
+            prompts++
+            ToolResult(success = true, output = "Choose a field", awaitingInput = true)
+        })
+        val engine = DagExecutionEngine(store, registry)
+        val graph = resultGraph()
+
+        assertEquals(ExecutionOutcome.NEEDS_INPUT, engine.submitAndRun(graph, testCtx()).status)
+        assertEquals(ExecutionOutcome.NEEDS_INPUT, engine.resumeGraph(graph.graphId, testCtx()).status)
+        val completed = engine.resumeGraph(graph.graphId, testCtx(), inputResult = ToolResult(true, "Wrote the field"))
+        assertEquals(ExecutionOutcome.SUCCEEDED, completed.status)
+        assertEquals("Wrote the field", completed.nodeOutputs["action"])
+        assertEquals(1, prompts)
+        assertEquals(1, log.size)
+    }
+
+    @Test
+    fun outgoingBubbleEvidenceSurvivesWorkflowAggregationAndResume() = runBlocking {
+        val log = mutableListOf<String>()
+        val store = InMemoryDagStoreAdapter()
+        val registry = testRegistry(callLog = log)
+        val evidence = MessageEvidence.OUTGOING_BUBBLE_OBSERVED
+        var sendAttempts = 0
+        registry.register(outcomeTool {
+            sendAttempts++
+            ToolResult(evidence.outcome, "Outgoing bubble observed in WhatsApp.", messageEvidence = evidence)
+        })
+        val engine = DagExecutionEngine(store, registry)
+        val graph = resultGraph()
+
+        val dispatched = engine.submitAndRun(graph, testCtx())
+        val resumed = engine.resumeGraph(graph.graphId, testCtx())
+        for (result in listOf(dispatched, resumed)) {
+            assertEquals(ExecutionOutcome.DISPATCH_UNVERIFIED, result.status)
+            assertEquals(evidence, result.messageEvidence)
+            assertFalse(result.status.verified)
+        }
+        assertEquals(1, sendAttempts)
+        assertTrue(log.isEmpty())
+        assertFalse(MessageEvidence.SEND_REQUESTED.outcome.verified)
+        assertTrue(MessageEvidence.DELIVERY_VERIFIED.outcome.verified)
+        assertTrue(MessageEvidence.READ_VERIFIED.outcome.verified)
+    }
+
+    @Test
+    fun verifiedStepAndFailureAggregateToPartialCompletion() = runBlocking {
+        val registry = testRegistry().apply {
+            register(outcomeTool { ToolResult(false, "Second action failed.") })
+        }
+        val store = InMemoryDagStoreAdapter()
+        val graph = DagGraphSpec("partial", "Partial", listOf(
+            DagNodeSpec("verify", DagNodeType.TOOL_CALL, "First", toolOrSubagentId = "facts.device_info"),
+            DagNodeSpec("fail", DagNodeType.TOOL_CALL, "Second", dependsOn = listOf("verify"), toolOrSubagentId = "result.action")
+        ))
+        val result = DagExecutionEngine(store, registry).submitAndRun(graph, testCtx())
+        assertEquals(ExecutionOutcome.PARTIALLY_COMPLETED, result.status)
+        assertTrue(result.summary.contains("Second action failed"))
+    }
+
+    @Test
+    fun scheduledChildIsReportedAsScheduled() = runBlocking {
+        val registry = testRegistry().apply {
+            register(outcomeTool { ToolResult(ExecutionOutcome.SCHEDULED, "Scheduled for later.") })
+        }
+        val result = DagExecutionEngine(InMemoryDagStoreAdapter(), registry).submitAndRun(resultGraph(), testCtx())
+        assertEquals(ExecutionOutcome.SCHEDULED, result.status)
+        assertEquals("Scheduled for later.", result.summary)
+    }
+
+    @Test
+    fun expiredApprovalStaysExpiredAndCannotRunTheGatedAction() = runBlocking {
+        val log = mutableListOf<String>()
+        val graph = DagGraphSpec("expiry", "Expiry", listOf(
+            DagNodeSpec("approval", DagNodeType.APPROVAL_GATE, "Approve"),
+            DagNodeSpec("action", DagNodeType.TOOL_CALL, "Action", dependsOn = listOf("approval"), toolOrSubagentId = "tasks.note")
+        ))
+        val engine = DagExecutionEngine(InMemoryDagStoreAdapter(), testRegistry(callLog = log))
+        assertEquals(ExecutionOutcome.AWAITING_APPROVAL, engine.submitAndRun(graph, testCtx()).status)
+        assertEquals(ExecutionOutcome.EXPIRED,
+            engine.resumeGraph(graph.graphId, testCtx(), expiredNodeIds = setOf("approval")).status)
+        assertEquals(ExecutionOutcome.EXPIRED,
+            engine.resumeGraph(graph.graphId, testCtx(), approvedNodeIds = setOf("approval")).status)
+        assertTrue(log.isEmpty())
+    }
+
+    @Test
+    fun concurrentSubmissionsOfTheSameWorkflowExecuteOnlyOnce() = runBlocking {
+        val store = InMemoryDagStoreAdapter()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var executions = 0
+        val registry = testRegistry().apply {
+            register(outcomeTool {
+                executions++
+                entered.complete(Unit)
+                release.await()
+                ToolResult(true, "Finished")
+            })
+        }
+        val engine = DagExecutionEngine(store, registry)
+        val graph = resultGraph()
+        val first = async { engine.submitAndRun(graph, testCtx()) }
+        entered.await()
+        val duplicate = async { engine.submitAndRun(graph, testCtx()) }
+        release.complete(Unit)
+        assertEquals(ExecutionOutcome.SUCCEEDED, first.await().status)
+        assertEquals(ExecutionOutcome.SUCCEEDED, duplicate.await().status)
+        assertEquals(1, executions)
+    }
+
+    @Test
+    fun recoveryDistinguishesBeforeDuringAndAfterRecordedDispatch() = runBlocking {
+        val recordedOutcomes = listOf(
+            null,
+            ToolResult(ExecutionOutcome.OUTCOME_UNKNOWN, "Dispatch was interrupted"),
+            ToolResult(ExecutionOutcome.DISPATCH_UNVERIFIED, "Outgoing bubble observed",
+                messageEvidence = MessageEvidence.OUTGOING_BUBBLE_OBSERVED)
+        )
+        for (recorded in recordedOutcomes) {
+            val store = object : DagStoreAdapter by InMemoryDagStoreAdapter() {
+                override suspend fun recoverDispatch(graphId: String, nodeId: String) = recorded
+            }
+            var invocations = 0
+            val registry = testRegistry().apply {
+                register(outcomeTool("comms.whatsapp") {
+                    invocations++
+                    ToolResult(ExecutionOutcome.DISPATCH_REQUESTED, "Send requested")
+                })
+            }
+            val graph = resultGraph().let {
+                it.copy(nodes = listOf(it.nodes.first().copy(
+                    toolOrSubagentId = "comms.whatsapp", status = ExecutionOutcome.RUNNING
+                ), it.nodes.last()))
+            }
+            store.saveGraph(graph)
+            val result = DagExecutionEngine(store, registry).resumeGraph(graph.graphId, testCtx())
+            assertEquals(recorded?.outcome ?: ExecutionOutcome.DISPATCH_REQUESTED, result.status)
+            assertEquals(recorded?.messageEvidence, result.messageEvidence)
+            assertEquals(if (recorded == null) 1 else 0, invocations)
+            assertEquals(ExecutionOutcome.PENDING, store.loadGraph(graph.graphId)?.nodes?.last()?.status)
+        }
+    }
+
+    @Test
+    fun quietWorkflowRunsLocalPrefixAndResumesAtTheAuthorizedScreenStep() = runBlocking {
+        val log = mutableListOf<String>()
+        val store = InMemoryDagStoreAdapter()
+        val registry = testRegistry(callLog = log)
+        val graph = DagGraphSpec("quiet-schedule", "Read and open", listOf(
+            DagNodeSpec("read", DagNodeType.TOOL_CALL, "Read", toolOrSubagentId = "facts.device_info"),
+            DagNodeSpec("screen", DagNodeType.TOOL_CALL, "Open", listOf("read"), "tasks.note", requiresForegroundUi = true)
+        ))
+        val engine = DagExecutionEngine(store, registry, executionGate = { node, ctx ->
+            if (node.requiresForegroundUi && !ctx.scheduledForegroundAuthorized) {
+                ToolResult(ExecutionOutcome.WAITING_FOREGROUND, "Waiting for foreground authorization.")
+            } else null
+        })
+        val automatic = testCtx().copy(scheduledChainId = 10)
+        assertEquals(ExecutionOutcome.WAITING_FOREGROUND, engine.submitAndRun(graph, automatic).status)
+        assertEquals(1, log.size)
+        assertEquals(ExecutionOutcome.WAITING_FOREGROUND, engine.resumeGraph(graph.graphId, automatic).status)
+        assertEquals(ExecutionOutcome.SUCCEEDED, engine.resumeGraph(
+            graph.graphId, automatic.copy(scheduledForegroundAuthorized = true)
+        ).status)
+        assertEquals(1, log.count { it.startsWith("facts:") })
+        assertEquals(1, log.count { it.startsWith("note:") })
+    }
+
+    private fun resultGraph() = DagGraphSpec("result", "Action with dependent", listOf(
+        DagNodeSpec("action", DagNodeType.TOOL_CALL, "Action", toolOrSubagentId = "result.action", maxRetries = 1),
+        DagNodeSpec("dependent", DagNodeType.TOOL_CALL, "Dependent", dependsOn = listOf("action"), toolOrSubagentId = "tasks.note")
+    ))
+
+    private fun outcomeTool(toolId: String = "result.action", result: suspend () -> ToolResult) = object : AgentTool {
+        override val id = toolId
+        override val name = "Action"
+        override val description = ""
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.NATIVE_API
+        override val requiresForeground = false
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult = result()
     }
 }

@@ -11,10 +11,12 @@ import kotlinx.coroutines.sync.Mutex
 import java.util.UUID
 
 enum class ExecutionState {
-    IDLE, UNDERSTANDING, LISTENING_FOR_QUERY, LAUNCHING_TARGET_APP, FOCUSING_INPUT,
+    IDLE, UNDERSTANDING, REQUESTING_GEMINI, LISTENING_FOR_QUERY, LAUNCHING_TARGET_APP, FOCUSING_INPUT,
     ENTERING_TEXT, SUBMITTING, WAITING_FOR_RESPONSE, READING_RESPONSE, RUNNING,
-    COMPLETED, CANCELLED, FAILED, AWAITING_INPUT
+    COMPLETED, CANCELLED, FAILED, AWAITING_INPUT, WAITING, UNVERIFIED
 }
+
+private fun DagExecutionResult.toReply() = Reply(summary, status, messageEvidence)
 internal data class PendingInput(val kind: String, val pkg: Set<String>, val expires: Long, val controller: QueryController? = null, val owner: String? = null, val verb: String = "click")
 
 class ActionOrchestrator(private val app: MateApp) {
@@ -24,6 +26,7 @@ class ActionOrchestrator(private val app: MateApp) {
     private val communication = CommunicationActions(app)
     internal val memory get() = app.memoryEngine.workingContext.session
     private var memoryThread: String? = null
+    private var lastClarificationAt: Long? = null
     private val tasksExecutor by lazy { TasksExecutor(app) }
     private val deviceControl by lazy { DeviceControlExecutor(app) }
     private val bannedManager by lazy { BannedPeopleManager(app) }
@@ -39,7 +42,8 @@ class ActionOrchestrator(private val app: MateApp) {
             },
             approvalGate = { node, resolvedParams, ctx ->
                 evaluateDagNodeApproval(node, resolvedParams, ctx)
-            }
+            },
+            executionGate = ::scheduledAccessBlock
         )
     }
     @Volatile private var toolsRegistered = false
@@ -82,7 +86,7 @@ class ActionOrchestrator(private val app: MateApp) {
             else -> Reply("That assistant command is unavailable here.", false)
         }
     }
-    private fun ensureToolsRegistered() {
+    internal fun ensureToolsRegistered() {
         if (toolsRegistered) return
         synchronized(this) {
             if (!toolsRegistered) {
@@ -108,14 +112,24 @@ class ActionOrchestrator(private val app: MateApp) {
     private var running: Job? = null
     @Volatile private var cancelling = false
     private var pending: PendingInput? = null
+    private data class GeminiOffer(
+        val review: GeminiRoute.Review, val thread: String, val expires: Long, val policyRevision: Long
+    )
+    private var geminiOffer: GeminiOffer? = null
     private var pausedDagGraphId: String? = null
     @Volatile private var runningScheduled = false
     private var appChoices = emptyList<LaunchableApp>()
     private var appChoiceUntil = 0L
     private val choosingApp get() = appChoices.isNotEmpty() && android.os.SystemClock.elapsedRealtime() < appChoiceUntil
     internal val reading get() = app.reader.running
-    val awaitingInput get() = (pending != null && android.os.SystemClock.elapsedRealtime() < pending!!.expires) || MateControls.active?.explorer?.awaitingChoice == true ||
+    val awaitingInput get() = (pending != null && android.os.SystemClock.elapsedRealtime() < pending!!.expires) ||
+        geminiOffer?.let { android.os.SystemClock.elapsedRealtime() < it.expires } == true || MateControls.active?.explorer?.awaitingChoice == true ||
         MateControls.active?.contextualTasks?.awaitingField == true || app.reader.awaitingChoice || choosingApp
+
+    internal fun awaitingVoiceClarification(thread: String): Boolean =
+        memoryThread == thread && (awaitingInput || lastClarificationAt?.let {
+            android.os.SystemClock.elapsedRealtime() - it in 0L..60_000L
+        } == true)
     private var readingPackage = ""
     private var readingSource = ""
     private var readingLines = emptyList<String>()
@@ -126,6 +140,14 @@ class ActionOrchestrator(private val app: MateApp) {
         is AgentCommand.Communicate, is AgentCommand.Utility, is AgentCommand.Type, is AgentCommand.AppSearch, is AgentCommand.ReadFrom, is AgentCommand.ReadChoice, is AgentCommand.Open, is AgentCommand.Search, is AgentCommand.Gemini, is AgentCommand.Select, is AgentCommand.ElementAction, is AgentCommand.Explore, is AgentCommand.Note, is AgentCommand.Reminder, is AgentCommand.ScheduledChain, is AgentCommand.ScheduledBatch, is AgentCommand.Ban, is AgentCommand.Notifications, is AgentCommand.Alias, is AgentCommand.Goal, is AgentCommand.CloudQuery, is AgentCommand.Unknown -> true
         is AgentCommand.Compound -> command.actions.any(::privatePayload)
         else -> false
+    }
+    private fun canRetainCommandText(command: AgentCommand): Boolean = when (command) {
+        is AgentCommand.Open -> !AppAccessPolicy.blocksName(command.name) && !AppAccessPolicy.blocksPackage(command.name)
+        is AgentCommand.Close -> !AppAccessPolicy.blocksName(command.name) && !AppAccessPolicy.blocksPackage(command.name)
+        is AgentCommand.Compound -> command.actions.all(::canRetainCommandText)
+        is AgentCommand.ScheduledChain -> AgentParser.parseChainSteps(command.stepsRaw).all(::canRetainCommandText)
+        is AgentCommand.ScheduledBatch -> command.chains.all(::canRetainCommandText)
+        else -> !privatePayload(command)
     }
     private val dao get() = app.store.exchanges()
 
@@ -138,6 +160,7 @@ class ActionOrchestrator(private val app: MateApp) {
         lastRead = ""
         readingSource = ""
         app.reader.clearPrivateState()
+        geminiOffer = null
         app.diagnostics.clearPrivateState()
         MateControls.active?.clearPendingReview()
         MateControls.active?.contextualTasks?.forgetEdit()
@@ -150,6 +173,8 @@ class ActionOrchestrator(private val app: MateApp) {
         preview = ""
         plan = ""
         pending = null
+        geminiOffer = null
+        lastClarificationAt = null
         pausedDagGraphId = null
         appChoices = emptyList()
         app.reader.stop(resumeVoice = false)
@@ -199,7 +224,7 @@ class ActionOrchestrator(private val app: MateApp) {
             delay(30000)
             if (pending === waiting) {
                 pending = null
-                waiting.owner?.let { dao.finish(it, "Input timed out. Start the command again.", false, "Timed out", "") }
+                waiting.owner?.let { dao.finish(it, "Input timed out. Start the command again.", false, ExecutionOutcome.EXPIRED.label, "") }
                 state.value = ExecutionState.FAILED
                 description.value = "Input timed out"
             }
@@ -215,7 +240,10 @@ class ActionOrchestrator(private val app: MateApp) {
         }
         if (quickParsed == AgentCommand.Stop || quickParsed == AgentCommand.StopReading) { cancel(); return "Stopped." }
         if (quickParsed == AgentCommand.Utility("preview")) {
+            val suggestion = geminiOffer?.takeIf { it.thread == thread && it.expires > android.os.SystemClock.elapsedRealtime() &&
+                it.policyRevision == app.network.policyRevision && app.network.geminiPermitted() }
             return when {
+                suggestion != null -> "Gemini suggested ${suggestion.review.description}. Say or type ‘Run suggested command’ to continue."
                 plan.isNotBlank() -> plan
                 awaitingInput -> preview.ifBlank { "I’m waiting for you to choose a verified option." }
                 else -> "There is no staged action to preview."
@@ -229,6 +257,7 @@ class ActionOrchestrator(private val app: MateApp) {
             if (service != null) service.pause() else cancel()
             return if (service == null) "Current tasks stopped. Voice activation is off." else "Paused. Resume from Mate."
         }
+        app.schedulerRecovery.await()
         dao.find(requestId)?.let { return it.answer }
         if (!lock.tryLock()) {
             if (!cancelling || withTimeoutOrNull(1500) { lock.lock(); true } != true)
@@ -236,19 +265,30 @@ class ActionOrchestrator(private val app: MateApp) {
         }
         cancelling = false
         try {
+            dao.find(requestId)?.let { return it.answer }
             return withContext(Dispatchers.Main.immediate) {
                 if (app.reader.running) app.reader.stop(resumeVoice = false)
-                running = currentCoroutineContext()[Job]
                 val currentPkg = MateControls.active?.currentPackage().orEmpty()
                 if (memoryThread != thread) {
                     app.memoryEngine.workingContext.switchThread(thread)
                     memoryThread = thread
                 }
+                lastClarificationAt = null
+                val offer = geminiOffer.also { geminiOffer = null }
+                val reviewed = if (AutonReasoner.normalizePattern(wakeCommand(raw) ?: raw) == "run suggested command") {
+                    val valid = offer?.takeIf { it.thread == thread && it.expires > android.os.SystemClock.elapsedRealtime() &&
+                        it.policyRevision == app.network.policyRevision && app.network.geminiPermitted() }
+                        ?: return@withContext "There is no current Gemini suggestion to run. Give the command again."
+                    valid.review
+                } else null
+                running = currentCoroutineContext()[Job]
                 if (!preferences.privacyMode) {
                     app.memoryEngine.workingContext.updateScreen(currentPkg)
                 }
                 ensureToolsRegistered()
-                val autonPlan = if (awaitingInput) {
+                val autonPlan = if (reviewed != null) {
+                    app.auton.reviewedGeminiPlan(reviewed)
+                } else if (awaitingInput) {
                     AutonV2Plan(
                         command = quickParsed,
                         resolvedInput = raw,
@@ -266,16 +306,17 @@ class ActionOrchestrator(private val app: MateApp) {
                 val effectiveRaw = autonPlan.resolvedInput
                 app.diagnostics.note("${AutonReasonerV2.MODEL_NAME} (Tier ${autonPlan.tier}) parsed " + parsed.javaClass.simpleName)
                 currentRequest = requestId
-                val isPayload = awaitingInput
+                val isPayload = awaitingInput || reviewed != null
+                var stagedGemini = false
+                var interpretationProvider = autonPlan.thought.provider
                 val displayCommand = when {
                     preferences.privacyMode || isPayload -> "User-directed ${parsed.javaClass.simpleName}"
-                    parsed is AgentCommand.ScheduledChain -> raw.take(800)
-                    privatePayload(parsed) -> "User-directed ${parsed.javaClass.simpleName}"
+                    !canRetainCommandText(parsed) -> "User-directed ${parsed.javaClass.simpleName}"
                     else -> raw.take(300)
                 }
                 dao.record(Exchange(requestId, thread, System.currentTimeMillis(), displayCommand, "Running…",
                     if (parsed is AgentCommand.Facts) parsed.command.title else parsed.javaClass.simpleName, false, "Running"))
-                if (!preferences.privacyMode && !isPayload) {
+                if (!preferences.privacyMode && (!isPayload || reviewed != null)) {
                     dao.step(ExecutionStep(
                         requestId = requestId,
                         action = AutonReasonerV2.MODEL_NAME,
@@ -294,7 +335,11 @@ class ActionOrchestrator(private val app: MateApp) {
                             else -> null
                         }
                         val controls = MateControls.active
-                        val primary = if (number != null && choosingApp) {
+                        val primary = if (reviewed != null) {
+                            if (offer?.policyRevision == app.network.policyRevision && app.network.geminiPermitted()) {
+                                perform(context, parsed, requestId, fromVoice, thread)
+                            } else Reply("The Gemini suggestion expired when network or privacy settings changed.", ExecutionOutcome.NEEDS_CLARIFICATION)
+                        } else if (number != null && choosingApp) {
                             val selected = appChoices.getOrNull(number - 1)
                             if (selected == null) Reply("Choose a number from the current app list.", false)
                             else {
@@ -322,32 +367,88 @@ class ActionOrchestrator(private val app: MateApp) {
                                     controls?.explorer?.awaitingChoice == true ||
                                     (controls?.explorer?.hasContext == true && controls.explorer.canMatch(effectiveRaw.trim()))
                                 )) AgentCommand.Select(effectiveRaw.trim()) else parsed
-                            if (resolved !== parsed || autonPlan.tier == 1) {
+                            val revision = app.network.policyRevision
+                            val assistance = if (!isPayload && resolved === parsed && app.network.geminiPermitted()) {
+                                app.auton.assistWithGemini(raw, autonPlan) {
+                                    withContext(Dispatchers.Main.immediate) {
+                                        update(ExecutionState.REQUESTING_GEMINI, "Requesting Gemini assistance…")
+                                        if (fromVoice) BroVoiceService.active?.requestingGemini()
+                                    }
+                                }
+                            } else GeminiRoute.Local
+                            if (assistance == GeminiRoute.Local && !isPayload && !preferences.privacyMode &&
+                                autonPlan.interpretation?.understanding == Understanding.UNDERSTOOD) {
+                                app.geminiBrain.usage.localCommand()
+                            }
+                            if (assistance is GeminiRoute.Review && revision == app.network.policyRevision && app.network.geminiPermitted()) {
+                                stagedGemini = true
+                                interpretationProvider = InterpretationProvider.GEMINI
+                                val proposal = GeminiOffer(assistance, thread, android.os.SystemClock.elapsedRealtime() + 30_000L, revision)
+                                geminiOffer = proposal
+                                lifetime.launch {
+                                    delay(30_000L)
+                                    if (geminiOffer === proposal) geminiOffer = null
+                                }
+                                Reply("Gemini suggested ${assistance.description}. Say or type ‘Run suggested command’ to continue.", ExecutionOutcome.NEEDS_CLARIFICATION)
+                            } else if (assistance is GeminiRoute.Clarify && revision == app.network.policyRevision && app.network.geminiPermitted()) {
+                                interpretationProvider = InterpretationProvider.GEMINI
+                                Reply(assistance.question, ExecutionOutcome.NEEDS_CLARIFICATION)
+                            } else if (assistance != GeminiRoute.Local) {
+                                val question = (parsed as? AgentCommand.Clarify)?.question
+                                    ?: "I couldn’t identify a supported action. Please rephrase the command."
+                                Reply(question, ExecutionOutcome.NEEDS_CLARIFICATION)
+                            } else if (resolved !== parsed || autonPlan.tier == 1) {
                                 perform(context, resolved, requestId, fromVoice, thread)
                             } else {
                                 performPlan(context, autonPlan, requestId, fromVoice, thread)
                             }
                         }
                         val pausedId = pausedDagGraphId
-                        if (primary.completed && !awaitingInput && pausedId != null) {
+                        if (isPayload && (primary.completed || primary.dispatched) && !awaitingInput && pausedId != null) {
                             pausedDagGraphId = null
                             val ctx = buildToolContext(context, requestId, fromVoice, thread)
-                            val resumed = dagEngine.resumeGraph(pausedId, ctx) { node ->
+                            val resumed = dagEngine.resumeGraph(
+                                pausedId, ctx, inputResult = ToolResult(primary.outcome, primary.body, messageEvidence = primary.messageEvidence)
+                            ) { node ->
                                 prepareUiNode(node)
                             }
-                            Reply(resumed.summary, resumed.status == DagGraphStatus.SUCCEEDED)
+                            recordResumedWorkflow(resumed)
+                            enqueueApprovalIfNeeded(resumed)
+                            if (resumed.awaitingInput) pausedDagGraphId = pausedId
+                            resumed.toReply()
                         } else primary
                     }
-                    val status = when { result.body == WAITING -> "Awaiting confirmation"; awaitingInput -> "Awaiting input"; result.completed -> "Completed"; result.dispatched -> "Unverified"; else -> "Failed" }
-                    dao.finish(requestId, if(preferences.privacyMode || parsed is AgentCommand.Communicate || parsed is AgentCommand.Utility || parsed is AgentCommand.Select || parsed is AgentCommand.ReadFrom || parsed is AgentCommand.ReadChoice || parsed is AgentCommand.AppSearch || parsed is AgentCommand.ElementAction || parsed is AgentCommand.Explore || parsed is AgentCommand.Unknown || (parsed is AgentCommand.Compound && privatePayload(parsed))) "Screen task: $status." else if (parsed in listOf(AgentCommand.Read, AgentCommand.ReadMore, AgentCommand.Repeat) || (readingLines.isNotEmpty() && result.body.startsWith(readingSource))) "Read available screen response." else result.body,
-                        result.completed, status, MateControls.active?.currentPackage().orEmpty())
-                    if (!result.completed) app.diagnostics.fail(if (preferences.privacyMode || privatePayload(parsed)) safeFailure(parsed, result.body) else result.body)
-                    app.auton.learnOutcome(raw, effectiveRaw, parsed, currentPkg, result.completed, result.body)
-                    if (!preferences.privacyMode && !isPayload) {
-                        app.memoryEngine.workingContext.recordObservation(parsed.javaClass.simpleName, result.body)
-                        app.memoryEngine.captureFromUtterance(raw, result.body, requestId, result.completed)
+                    val outcome = if (awaitingInput && result.completed) ExecutionOutcome.NEEDS_INPUT else result.outcome
+                    if (!preferences.privacyMode && (!isPayload || reviewed != null)) {
+                        dao.step(ExecutionStep(requestId = requestId, action = INTERPRETATION_STEP, targetPackage = "",
+                            status = interpretationProvider.name, createdAt = System.currentTimeMillis()))
                     }
-                    update(if(awaitingInput) ExecutionState.AWAITING_INPUT else if (result.completed) ExecutionState.COMPLETED else ExecutionState.FAILED, result.body.take(90))
+                    if (outcome == ExecutionOutcome.NEEDS_CLARIFICATION) lastClarificationAt = android.os.SystemClock.elapsedRealtime()
+                    if (!preferences.privacyMode && !isPayload) {
+                        memory.recordCommandResult(parsed, outcome, System.currentTimeMillis())
+                    }
+                    val status = outcome.label
+                    dao.finish(requestId, if (result.body == WAITING) WAITING else if(preferences.privacyMode || reviewed != null || stagedGemini || parsed is AgentCommand.Communicate || parsed is AgentCommand.Utility || parsed is AgentCommand.Select || parsed is AgentCommand.ReadFrom || parsed is AgentCommand.ReadChoice || parsed is AgentCommand.AppSearch || parsed is AgentCommand.ElementAction || parsed is AgentCommand.Explore || parsed is AgentCommand.Unknown || (parsed is AgentCommand.Compound && privatePayload(parsed))) "Screen task: $status." else if (parsed in listOf(AgentCommand.Read, AgentCommand.ReadMore, AgentCommand.Repeat) || (readingLines.isNotEmpty() && result.body.startsWith(readingSource))) "Read available screen response." else result.body,
+                        outcome.verified, status, MateControls.active?.currentPackage().orEmpty())
+                    if (outcome == ExecutionOutcome.FAILED) app.diagnostics.fail(if (preferences.privacyMode || privatePayload(parsed)) safeFailure(parsed, result.body) else result.body)
+                    if (reviewed != null && outcome.verified) {
+                        app.auton.learnReviewedGemini(reviewed)
+                    } else if (reviewed == null && (outcome.verified || outcome == ExecutionOutcome.FAILED)) {
+                        app.auton.learnOutcome(raw, effectiveRaw, parsed, currentPkg, outcome.verified, result.body)
+                    }
+                    if (!preferences.privacyMode && !isPayload && !stagedGemini) {
+                        app.memoryEngine.workingContext.recordObservation(parsed.javaClass.simpleName, result.body)
+                        app.memoryEngine.captureFromUtterance(raw, result.body, requestId, outcome.verified)
+                    }
+                    val presentation = when {
+                        outcome.verified -> ExecutionState.COMPLETED
+                        outcome == ExecutionOutcome.CANCELLED -> ExecutionState.CANCELLED
+                        outcome.awaitingInput -> ExecutionState.AWAITING_INPUT
+                        outcome.waiting || outcome == ExecutionOutcome.SCHEDULED -> ExecutionState.WAITING
+                        outcome.dispatched || outcome == ExecutionOutcome.PARTIALLY_COMPLETED -> ExecutionState.UNVERIFIED
+                        else -> ExecutionState.FAILED
+                    }
+                    update(presentation, result.body.take(90))
                     result.body
                 } catch (cancel: CancellationException) {
                     pending = null
@@ -423,22 +524,17 @@ class ActionOrchestrator(private val app: MateApp) {
         else -> "The last ${command.javaClass.simpleName.lowercase()} action did not produce a verified result."
     }
 
-    internal suspend fun executeScheduledChain(context: Context, chain: ScheduledChainEntity): Reply {
+    internal suspend fun executeScheduledChain(
+        context: Context, chain: ScheduledChainEntity, foregroundRequested: Boolean = false
+    ): Reply {
+        ensureToolsRegistered()
         val parsed = ScheduledPayload.decode(chain.stepsRaw)
         if (parsed.isEmpty() || parsed.any { !ScheduledPayload.isSupported(it) }) {
-            return Reply("Scheduled chain contains an unsupported step.", false)
-        }
-        val needsUi = parsed.any { cmd ->
-            cmd !is AgentCommand.Facts && cmd !is AgentCommand.Calculate &&
-                cmd !is AgentCommand.Note && cmd !is AgentCommand.Ban &&
-                cmd !is AgentCommand.DeviceControl && cmd !is AgentCommand.Notifications
-        }
-        if (needsUi && MateControls.active == null) {
-            return Reply("Turn on Mate Accessibility Controls in Android Settings so scheduled app tasks can run.", false)
+            return Reply("Scheduled chain contains an unsupported step.", ExecutionOutcome.UNSUPPORTED)
         }
         if (!lock.tryLock()) {
             if (withTimeoutOrNull(2500) { lock.lock(); true } != true)
-                return Reply("Another task was busy when scheduled chain fired.", false)
+                return Reply("Another command is running. This mission will wait for another opportunity.", ExecutionOutcome.WAITING_FOREGROUND)
         }
         try {
             return withContext(Dispatchers.Main.immediate) {
@@ -456,44 +552,51 @@ class ActionOrchestrator(private val app: MateApp) {
                         "Running"
                     )
                 )
-                val returnPkg = if (needsUi && context !is android.app.Activity) {
-                    MateControls.active?.captureForegroundAppBeforeSchedule()
-                } else {
-                    null
-                }
                 runningScheduled = true
-                val ctx = buildToolContext(context, reqId, false, "scheduled-chains")
-                val existingGraph = dagStore.loadGraph("chain-${chain.id}")
-                val dagRes = if (existingGraph != null && existingGraph.status != DagGraphStatus.SUCCEEDED) {
-                    dagEngine.resumeGraph(existingGraph.graphId, ctx) { node -> prepareUiNode(node) }
-                } else {
+                val ctx = scheduledContext(
+                    buildToolContext(context, reqId, false, "scheduled-chains"), chain, foregroundRequested
+                )
+                val restore = ctx.scheduledForegroundAuthorized && context !is android.app.Activity
+                val previousApp = if (restore) MateControls.active?.captureForegroundAppBeforeSchedule() else null
+                val graphId = app.tasksStore.tasks().findGraphByChain(chain.id)?.graphId ?: "chain-${chain.id}"
+                if (dagStore.loadGraph(graphId) == null) {
                     val graph = DagBuilder.fromCommands(
-                        graphId = "chain-${chain.id}-${System.currentTimeMillis()}",
+                        graphId = graphId,
                         title = chain.title,
                         commands = parsed,
                         reasonerV2 = app.auton.reasonerV2,
                         registry = app.auton.toolRegistry
                     )
-                    dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
+                    dagStore.saveGraphWithChain(graph, scheduledChainId = chain.id)
                 }
+                val dagRes = dagEngine.resumeGraph(graphId, ctx.copy(workflowId = graphId)) { node -> prepareUiNode(node) }
                 enqueueApprovalIfNeeded(dagRes)
                 if (dagRes.needsUnlock || dagRes.awaitingApprovalNodeId != null) {
                     ReminderScheduler.hasWaitingChains = true
                 }
-                val reply = Reply(dagRes.summary, dagRes.status == DagGraphStatus.SUCCEEDED)
+                var reply = dagRes.toReply()
                 runningScheduled = false
-                if (needsUi && context !is android.app.Activity && MateControls.active != null) {
-                    delay(300)
-                    MateControls.active?.returnToPreviousApp(returnPkg)
+                if (previousApp != null) {
+                    val openedByMission = parsed.flatMap { step ->
+                        when (step) {
+                            is AgentCommand.Open -> InstalledApps(context).resolve(step.name).map { it.packageName }
+                            is AgentCommand.Communicate -> listOfNotNull(CommunicationPolicy.appPackage(step.app))
+                            else -> emptyList()
+                        }
+                    }.toSet()
+                    val restoration = MateControls.active?.returnToPreviousApp(previousApp, openedByMission)
+                    if (restoration != null) reply = reply.copy(body = "${reply.body} $restoration")
                 }
                 dao.finish(
                     reqId,
-                    if (app.preferences.privacyMode) "Scheduled chain completed=${reply.completed}" else reply.body,
+                    if (app.preferences.privacyMode) reply.outcome.label else reply.body,
                     reply.completed,
-                    if (reply.completed) "Completed" else "Failed",
+                    reply.outcome.label,
                     MateControls.active?.currentPackage().orEmpty()
                 )
-                app.auton.learnOutcome(chain.title, chain.title, AgentCommand.Compound(parsed), MateControls.active?.currentPackage().orEmpty(), reply.completed, reply.body)
+                if (reply.completed || reply.outcome == ExecutionOutcome.FAILED) {
+                    app.auton.learnOutcome(chain.title, chain.title, AgentCommand.Compound(parsed), MateControls.active?.currentPackage().orEmpty(), reply.completed, reply.body)
+                }
                 reply
             }
         } finally {
@@ -501,6 +604,40 @@ class ActionOrchestrator(private val app: MateApp) {
             currentRequest = null
             lock.unlock()
         }
+    }
+
+    private fun scheduledContext(
+        ctx: ToolExecutionContext,
+        chain: ScheduledChainEntity,
+        foregroundRequested: Boolean = false
+    ): ToolExecutionContext = ctx.copy(
+        scheduledChainId = chain.id,
+        scheduledForegroundAuthorized = foregroundRequested || chain.executionMode == ScheduledExecutionMode.ALLOW_FOREGROUND.name,
+        scheduledDeadlineMs = ScheduledPayload.deadline(chain)
+    )
+
+    private suspend fun scheduledAccessBlock(node: DagNodeSpec, ctx: ToolExecutionContext): ToolResult? {
+        val chainId = ctx.scheduledChainId ?: return null
+        val tasks = app.tasksStore.tasks()
+        val workflowId = ctx.workflowId
+        if (workflowId == null || tasks.findGraph(workflowId)?.scheduledChainId != chainId ||
+            tasks.findChain(chainId)?.status != ExecutionOutcome.RUNNING.label) {
+            return ToolResult(ExecutionOutcome.CANCELLED, "The scheduled mission is no longer active.")
+        }
+        val requirements = ScheduledRequirements.forNode(node, app.auton.toolRegistry)
+        val controls = MateControls.active
+        val activity = ctx.extras["androidContext"] as? android.app.Activity
+        val connectivity = app.getSystemService(android.net.ConnectivityManager::class.java)
+        val access = ScheduledAccess(
+            foregroundAuthorized = ctx.scheduledForegroundAuthorized,
+            unlocked = app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked != true,
+            foregroundAvailable = !requirements.foreground ||
+                (controls?.scheduledForegroundAvailable() ?: (activity?.hasWindowFocus() == true)),
+            screenControlsReady = controls != null,
+            notificationAccessReady = MateNotificationListener.active != null,
+            networkReady = !requirements.network || (app.network.isNetworkEnabled() && connectivity?.activeNetwork != null)
+        )
+        return ScheduledExecutionPolicy.blocked(requirements, access, System.currentTimeMillis(), ctx.scheduledDeadlineMs)
     }
 
     internal suspend fun executeRoutineSteps(context: Context, steps: List<AgentCommand>, thread: String): Reply {
@@ -517,7 +654,7 @@ class ActionOrchestrator(private val app: MateApp) {
         val res = dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
         enqueueApprovalIfNeeded(res)
         if (res.awaitingInput) pausedDagGraphId = graph.graphId
-        return Reply(res.summary, res.status == DagGraphStatus.SUCCEEDED)
+        return res.toReply()
     }
 
     private suspend fun evaluateDagNodeApproval(
@@ -533,7 +670,7 @@ class ActionOrchestrator(private val app: MateApp) {
         } ?: return true
         val tier = tool.riskTier
         if (tier == RiskTier.T0 || tier == RiskTier.T1) return true
-        if (ctx.scheduledRunId != null && tier == RiskTier.T2) return true
+        if (ctx.scheduledChainId != null && tier == RiskTier.T2) return true
         val recipient = resolvedParams["recipient"]?.toString()?.takeIf { it.isNotBlank() }
         val scope = if (recipient != null) "recipient:$recipient" else "*"
         return app.autonomy.evaluateTool(tool.id, tier, scope).canAutoExecute
@@ -563,25 +700,91 @@ class ActionOrchestrator(private val app: MateApp) {
         )
     }
 
-    internal suspend fun resolveDagApproval(graphId: String, nodeId: String, approved: Boolean): DagExecutionResult? {
+    internal suspend fun resolveDagApproval(
+        graphId: String, nodeId: String, approved: Boolean, expired: Boolean = false, approvalId: Long? = null
+    ): DagExecutionResult = withContext(Dispatchers.Main.immediate) {
+        app.schedulerRecovery.await()
         ensureToolsRegistered()
-        val ctx = buildToolContext(app, graphId, false, "approval-resume")
-        return if (approved) {
-            dagEngine.resumeGraph(graphId, ctx, approvedNodeIds = setOf(nodeId)) { node -> prepareUiNode(node) }
-        } else {
-            dagEngine.resumeGraph(graphId, ctx, rejectedNodeIds = setOf(nodeId)) { node -> prepareUiNode(node) }
+        val chainId = app.tasksStore.tasks().findGraph(graphId)?.scheduledChainId
+        var ctx = buildToolContext(app, graphId, false, "approval-resume").copy(approvalId = approvalId)
+        if (chainId != null) {
+            val tasks = app.tasksStore.tasks()
+            val chain = tasks.findChain(chainId)
+                ?: return@withContext DagExecutionResult(graphId, ExecutionOutcome.CANCELLED, "The scheduled mission is no longer available.")
+            ctx = scheduledContext(ctx, chain).copy(workflowId = graphId)
+            if (ctx.scheduledDeadlineMs in 1L..System.currentTimeMillis()) {
+                return@withContext DagExecutionResult(graphId, ExecutionOutcome.EXPIRED, "The execution deadline passed.")
+            }
+            val claimed = tasks.claimChainForApproval(chainId, graphId, System.currentTimeMillis()) == 1
+            if (!claimed && (tasks.findChain(chainId)?.status != ExecutionOutcome.RUNNING.label ||
+                    tasks.findGraph(graphId)?.scheduledChainId != chainId)) {
+                return@withContext DagExecutionResult(graphId, ExecutionOutcome.CANCELLED, "The scheduled mission is no longer available.")
+            }
+        }
+        val result = dagEngine.resumeGraph(
+            graphId, ctx,
+            approvedNodeIds = if (approved) setOf(nodeId) else emptySet(),
+            rejectedNodeIds = if (!approved && !expired) setOf(nodeId) else emptySet(),
+            expiredNodeIds = if (expired) setOf(nodeId) else emptySet()
+        ) { node -> prepareUiNode(node) }
+        recordResumedWorkflow(result)
+        enqueueApprovalIfNeeded(result)
+        result
+    }
+
+    private suspend fun recordResumedWorkflow(result: DagExecutionResult) {
+        if (result.status == DagGraphStatus.RUNNING) return
+        val status = result.status.label
+        val chainId = app.tasksStore.tasks().findGraph(result.graphId)?.scheduledChainId
+        if (chainId != null) {
+            app.tasksStore.tasks().finishChainFromGraph(
+                chainId, result.graphId, result.status.name, status,
+                if (app.preferences.privacyMode) status else result.summary
+            )
+        }
+        val originalRequestId = result.graphId.removePrefix("cmd-")
+        if (originalRequestId != result.graphId) {
+            dao.finish(originalRequestId, "Workflow: $status.", result.status.verified, status,
+                MateControls.active?.currentPackage().orEmpty())
         }
     }
 
-    internal suspend fun resumePendingDagGraphs(context: Context) {
+    internal suspend fun resolveDagScreenReview(graphId: String, nodeId: String, reply: Reply): Reply {
+        ensureToolsRegistered()
+        val tasks = app.tasksStore.tasks()
+        var ctx = buildToolContext(app, graphId, false, "screen-review")
+        val chainId = tasks.findGraph(graphId)?.scheduledChainId
+        if (chainId != null) {
+            val now = System.currentTimeMillis()
+            val chain = tasks.findChain(chainId) ?: return Reply("The scheduled mission is no longer available.", ExecutionOutcome.CANCELLED)
+            ctx = scheduledContext(ctx, chain).copy(workflowId = graphId)
+            if (ctx.scheduledDeadlineMs in 1L..now) return Reply("The execution deadline passed.", ExecutionOutcome.EXPIRED)
+            if (tasks.claimChainForApproval(chainId, graphId, now) != 1) {
+                return Reply("The scheduled mission is no longer awaiting a response.", ExecutionOutcome.CANCELLED)
+            }
+        }
+        val result = dagEngine.resumeGraph(
+            graphId, ctx, screenReviewResult = nodeId to ToolResult(reply.outcome, reply.body)
+        ) { node -> prepareUiNode(node) }
+        recordResumedWorkflow(result)
+        enqueueApprovalIfNeeded(result)
+        return result.toReply()
+    }
+
+    internal suspend fun resumePendingDagGraphs(context: Context) = withContext(Dispatchers.Main.immediate) {
         ensureToolsRegistered()
         val locked = app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
-        if (locked) return
-        val pendingGraphs = app.tasksStore.tasks().incompleteGraphs()
-            .filter { it.scheduledChainId == null && it.status == DagGraphStatus.PAUSED_UNLOCK.name }
+        if (locked) return@withContext
+        app.autonomy.recoverResolvedGraphApprovals()
+        val tasks = app.tasksStore.tasks()
+        val pendingGraphs = tasks.incompleteGraphs().filter {
+            it.scheduledChainId == null && it.status in setOf(DagGraphStatus.AWAITING_APPROVAL.name, DagGraphStatus.PAUSED_UNLOCK.name)
+        }
         for (g in pendingGraphs) {
             val ctx = buildToolContext(context, g.graphId, false, "dag-resume")
-            dagEngine.resumeGraph(g.graphId, ctx) { node -> prepareUiNode(node) }
+            val result = dagEngine.resumeGraph(g.graphId, ctx) { node -> prepareUiNode(node) }
+            recordResumedWorkflow(result)
+            enqueueApprovalIfNeeded(result)
         }
     }
 
@@ -612,7 +815,7 @@ class ActionOrchestrator(private val app: MateApp) {
         val res = dagEngine.submitAndRun(graph, ctx) { node -> prepareUiNode(node) }
         enqueueApprovalIfNeeded(res)
         if (res.awaitingInput) pausedDagGraphId = graph.graphId
-        return Reply(res.summary, res.status == DagGraphStatus.SUCCEEDED)
+        return res.toReply()
     }
 
     private val selfAuditingTools = setOf(
@@ -628,7 +831,7 @@ class ActionOrchestrator(private val app: MateApp) {
             actionSummary = "${tool.name}: ${outcome.output.take(120)}",
             riskTier = tool.riskTier.name,
             policyDecision = if (ctx.extras["dagApproved"] == true) "APPROVED_ONCE" else "AUTO_ALLOW",
-            outcomeStatus = if (outcome.success) "Completed" else "Failed"
+            outcomeStatus = outcome.outcome.label
         )
     }
 
@@ -658,11 +861,11 @@ class ActionOrchestrator(private val app: MateApp) {
         if (plan.command is AgentCommand.CloudQuery && !outcome.success && !ctx.allowNetwork) {
             return Reply(
                 "Network access is disabled (${app.network.statusBadge()}). Enable Local LAN or Allowlisted Connectors in Settings, or say “tell me …” to use Gemini on your phone.",
-                false
+                ExecutionOutcome.WAITING_NETWORK
             )
         }
         recordUnifiedToolAudit(outcome, plan.preferredToolId, ctx)
-        return Reply(outcome.output, outcome.success, outcome.dispatched)
+        return Reply(outcome.output, outcome.outcome, outcome.messageEvidence)
     }
 
     private suspend fun buildToolContext(context: Context, id: String, fromVoice: Boolean, thread: String): ToolExecutionContext {
@@ -700,12 +903,12 @@ class ActionOrchestrator(private val app: MateApp) {
         val ctx = buildToolContext(context, id, fromVoice, thread)
         val outcome = app.auton.executePlan(plan, ctx, memory)
         recordUnifiedToolAudit(outcome, toolId, ctx)
-        val result = Reply(outcome.output, outcome.success, outcome.dispatched)
+        val result = Reply(outcome.output, outcome.outcome, outcome.messageEvidence)
         recordMemory(command, result)
         if(MateControls.active?.explorer?.awaitingChoice==true && pending==null) slot("select",setOf(engine().pkg()),verb=(command as? AgentCommand.ElementAction)?.verb ?: "click")
         dao.step(ExecutionStep(requestId = id, action = command.javaClass.simpleName,
             targetPackage = MateControls.active?.currentPackage().orEmpty(),
-            status = if (result.completed) "Completed" else if (result.dispatched) "Unverified" else "Failed",
+            status = result.outcome.label,
             createdAt = System.currentTimeMillis()))
         return result
     }

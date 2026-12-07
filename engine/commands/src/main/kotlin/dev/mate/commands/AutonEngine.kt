@@ -20,10 +20,11 @@ data class AutonThought(
     val planSteps: List<String>,
     val appliedLesson: String? = null,
     val riskLevel: String = "Low",
-    val strategy: String = "DIRECT"
+    val strategy: String = "DIRECT",
+    val provider: InterpretationProvider = InterpretationProvider.RULES
 ) {
     fun summaryText(): String = buildString {
-        append("$model · $strategy · Risk: $riskLevel")
+        append("$model · ${provider.label} · $strategy · Risk: $riskLevel")
         if (!appliedLesson.isNullOrBlank()) append("\nLesson: $appliedLesson")
         if (planSteps.isNotEmpty()) append("\nPlan: ${planSteps.joinToString(" → ")}")
     }
@@ -42,6 +43,7 @@ data class AutonPlan(
 object AutonReasoner {
     const val MODEL_NAME = "Auton 1.0"
     const val KIND_PHRASE_FIX = "PHRASE_FIX"
+    const val KIND_GEMINI_PHRASE = "GEMINI_PHRASE"
     const val KIND_STRATEGY_AVOID = "STRATEGY_AVOID"
 
     fun normalizePattern(raw: String): String = raw.trim()
@@ -71,21 +73,27 @@ object AutonReasoner {
         margin: Double,
         nowMs: Long = System.currentTimeMillis()
     ): AutonPlan {
-        val coref = memory.resolveCoreference(raw, nowMs)
-        var parsed = AgentParser.parseMatched(coref, fuzzy, threshold, margin)
-        var effectiveInput = coref
+        val prepared = AgentParser.prepare(raw).ifBlank { raw }
+        val coref = memory.resolveCoreference(prepared, nowMs)
+        val repeat = memory.resolveReplay(coref.trimEnd('.', '!', '?', '؟'), nowMs)
+        val local = if (repeat != null) LocalParse(repeat, InterpretationProvider.HEURISTIC)
+            else AgentParser.interpretMatched(coref, fuzzy, threshold, margin)
+        var parsed = local.command
+        var provider = if (coref != prepared) InterpretationProvider.HEURISTIC else local.provider
+        var effectiveInput = if (coref == prepared) raw else coref
         var appliedLesson: String? = null
 
         // 1. Apply learned PHRASE_FIX if parser returned Unknown or user previously corrected this exact phrase
         val key = normalizePattern(coref)
         val learned = lessons
-            .filter { it.kind == KIND_PHRASE_FIX && it.patternKey == key && it.successCount >= 1 }
+            .filter { it.kind in setOf(KIND_PHRASE_FIX, KIND_GEMINI_PHRASE) && it.patternKey == key && it.successCount >= 1 }
             .maxByOrNull { it.successCount * 10 - it.failCount }
         if (learned != null && CommunicationPolicy.permitsLearnedCommand(parsed) && !CommunicationPolicy.looksLikeDirectInstruction(coref)) {
             val candidate = AgentParser.parseMatched(learned.resolution, fuzzy, threshold, margin)
             if (candidate !is AgentCommand.Unknown && CommunicationPolicy.permitsLearnedCommand(candidate)) {
                 parsed = candidate
                 effectiveInput = learned.resolution
+                provider = InterpretationProvider.LEARNED_PHRASE
                 appliedLesson = "Mapped from previous learning to “${learned.resolution}”."
             }
         }
@@ -118,7 +126,8 @@ object AutonReasoner {
             planSteps = steps,
             appliedLesson = appliedLesson,
             riskLevel = risk,
-            strategy = strategy
+            strategy = strategy,
+            provider = provider
         )
         return AutonPlan(parsed, effectiveInput, thought)
     }

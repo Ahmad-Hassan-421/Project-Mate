@@ -1,5 +1,6 @@
 package dev.mate.tools
 
+import dev.mate.commands.ExecutionOutcome
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -82,8 +83,11 @@ class ToolRegistry {
         val candidates = findByCapability(capability, allowUiFallback, allowNetwork = ctx.allowNetwork)
             .filterNot { it.id in avoidToolIds }
         if (candidates.isEmpty()) {
+            if (!ctx.allowNetwork && findByCapability(capability, allowUiFallback).any { it.id !in avoidToolIds }) {
+                return null to ToolResult(ExecutionOutcome.WAITING_NETWORK, "Capability '$capability' requires network access.")
+            }
             return null to ToolResult(
-                success = false,
+                outcome = ExecutionOutcome.UNSUPPORTED,
                 output = "No registered tool provides capability '$capability'.",
                 errorCode = "CAPABILITY_UNAVAILABLE"
             )
@@ -114,7 +118,7 @@ class ToolRegistry {
                 continue
             }
             val result = tool.execute(params, ctx)
-            if (result.success || result.awaitingInput || result.dispatched) {
+            if (result.outcome !in setOf(ExecutionOutcome.FAILED, ExecutionOutcome.WAITING_PERMISSIONS)) {
                 return tool to result
             }
             lastFailure = tool to result

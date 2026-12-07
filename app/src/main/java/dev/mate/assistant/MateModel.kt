@@ -6,6 +6,7 @@ import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
+import androidx.room.withTransaction
 import dev.mate.commands.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -19,21 +20,31 @@ class MateApp : Application() {
     private val writes = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
     internal val schedulerRecovery by lazy {
         writes.async {
-            tasksStore.tasks().recoverInterruptedChains()
-            tasksStore.tasks().recoverInterruptedGraphs()
+            tasksStore.withTransaction {
+                val dao = tasksStore.tasks()
+                val now = System.currentTimeMillis()
+                dao.recoverInterruptedDispatches(now)
+                val chains = dao.requeueChainsWithSavedGraphs() + dao.recoverInterruptedChains()
+                val graphs = dao.recoverInterruptedGraphs(now)
+                chains to graphs
+            }
         }
     }
     override fun onCreate() {
         super.onCreate()
         preferences.recordVoiceActivation(false)
+        BannedCallResponder.restoreAudio(this)
         val started = System.currentTimeMillis()
         triggerBus.start()
         writes.launch {
+            BrainBackupManager(this@MateApp).recoverAliasRestore()
             store.exchanges().interruptOldRequests(WAITING, started)
             store.exchanges().recover()
             tasksStore.tasks().upcomingReminders(started).forEach { ReminderScheduler.schedule(this@MateApp, it) }
             tasksStore.tasks().upcomingChains(started).forEach { ReminderScheduler.scheduleChain(this@MateApp, it) }
+            ReminderScheduler.rearmWaitingDeadlines(this@MateApp)
             autonomy.migrateLegacyFastCommunication()
+            schedulerRecovery.await()
             autonomy.expireTimedOutApprovals(started)
             ReminderScheduler.resumeDueChains(this@MateApp)
             orchestrator.resumePendingDagGraphs(this@MateApp)
@@ -41,27 +52,38 @@ class MateApp : Application() {
             missions.refreshSuggestions(started)
         }
     }
-    fun saveFinalResult(id: String, message: String, success: Boolean) {
-        writes.launch { store.exchanges().result(id, message, success) }
-        android.os.Handler(mainLooper).post { speak(message) }
+    fun saveFinalResult(
+        id: String, message: String, outcome: ExecutionOutcome,
+        workflowId: String? = null, workflowNodeId: String? = null
+    ) {
+        writes.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
+            val reply = if (workflowId != null && workflowNodeId != null) {
+                orchestrator.resolveDagScreenReview(workflowId, workflowNodeId, Reply(message, outcome))
+            } else Reply(message, outcome)
+            store.exchanges().result(id, reply.body, reply.completed, reply.outcome.label)
+            speak(reply.body)
+        }
     }
     internal val diagnostics by lazy { VoiceDiagnostics(this) }
     val preferences by lazy { AgentPreferences(this) }
     internal val auton by lazy { AutonMemoryManager(this) }
     internal val memoryEngine by lazy { MemoryEngine(this) }
     internal val autonomy by lazy { AutonomyManager(this) }
+    internal val dispatches by lazy { ExternalDispatchLedger(this) }
     internal val triggerBus by lazy { ContextTriggerBus(this) }
     internal val missions by lazy { MissionManager(this) }
     internal val network by lazy { NetworkManager(this) }
+    internal val geminiBrain by lazy { GeminiBrainManager(this) }
     internal val resources by lazy { ResourceGovernor(this) }
     internal val v3Seams by lazy { dev.mate.sync.V3ExpansionBindings() }
     val orchestrator by lazy { ActionOrchestrator(this) }
     internal val reader by lazy { ContinuousScreenReader(this) }
     val speaker by lazy { MateSpeaker(this) }
-    fun speak(text: String) {
+    fun speak(text: String, conversationThread: String? = null) {
         if (reader.play(text)) return
         val service = BroVoiceService.active
-        if (service != null && !service.isPaused) service.respond(text) else {
+        if (service != null && !service.isPaused) service.respond(text, followUp = conversationThread != null,
+            conversationThread = conversationThread) else {
             MateControls.active?.showExecution("Speaking…")
             speaker.say(text) { MateControls.active?.showExecution(null) }
         }
@@ -73,7 +95,10 @@ class MateApp : Application() {
                 MateTasksStore.MIGRATION_1_2,
                 MateTasksStore.MIGRATION_2_3,
                 MateTasksStore.MIGRATION_3_4,
-                MateTasksStore.MIGRATION_4_5
+                MateTasksStore.MIGRATION_4_5,
+                MateTasksStore.MIGRATION_5_6,
+                MateTasksStore.MIGRATION_6_7,
+                MateTasksStore.MIGRATION_7_8
             )
             .build()
     }
@@ -93,15 +118,7 @@ class MateModel(app: Application) : AndroidViewModel(app) {
     val error = MutableStateFlow<String?>(null)
 
     fun steps(id: String) = dao.steps(id)
-    fun delete(start: Long, end: Long) {
-        getApplication<MateApp>().orchestrator.cancel()
-        viewModelScope.launch {
-            try { dao.deleteRange(start, end) }
-            catch (e: android.database.sqlite.SQLiteException) { error.value = "Mate couldn’t delete those exchanges." }
-        }
-    }
-
-    fun submit(activity: Activity, thread: String, input: String, saved: () -> Unit) {
+    fun submit(activity: Activity, thread: String, input: String, fromVoice: Boolean = false, saved: () -> Unit) {
         if (AgentParser.parse(input) in listOf(AgentCommand.Stop, AgentCommand.StopReading)) {
             getApplication<MateApp>().orchestrator.cancel()
             getApplication<MateApp>().speaker.stop()
@@ -114,11 +131,11 @@ class MateModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val app = getApplication<MateApp>()
-                val reply = CommandRunner(app).run(activity, thread, input)
+                val reply = CommandRunner(app).run(activity, thread, input, fromVoice = fromVoice)
                 if (parse(input) == Command.SLEEP) {
                     val service = BroVoiceService.active
                     if (service != null) service.sleepAfterReply() else app.speaker.say(reply)
-                } else app.speak(reply)
+                } else app.speak(reply, conversationThread = thread)
                 saved()
             } catch (cancel: CancellationException) {
                 throw cancel

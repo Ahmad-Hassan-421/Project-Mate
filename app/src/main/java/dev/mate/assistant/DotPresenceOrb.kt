@@ -192,7 +192,8 @@ internal fun InlineApprovalCard(
     request: ApprovalRequestEntity,
     onApproveOnce: () -> Unit,
     onAlwaysAllow: () -> Unit,
-    onReject: () -> Unit
+    onReject: () -> Unit,
+    privacy: Boolean = false
 ) {
     Card(
         modifier = Modifier.fillMaxWidth().testTag("approval_card_${request.id}"),
@@ -209,16 +210,17 @@ internal fun InlineApprovalCard(
                         color = MateAmber
                     )
                 }
-                Text(request.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                Text(if (privacy) "Action awaiting approval" else request.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
             }
-            Text(request.summary, style = MaterialTheme.typography.bodySmall)
+            Text(if (privacy) "Approval details are hidden in Privacy Mode." else request.summary, style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = onApproveOnce,
+                    enabled = !privacy,
                     modifier = Modifier.testTag("approval_once_${request.id}"),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                 ) { Text("Approve Once") }
-                if (request.riskTier != "T3") {
+                if (request.riskTier != "T3" && !privacy) {
                     OutlinedButton(
                         onClick = onAlwaysAllow,
                         modifier = Modifier.testTag("approval_rule_${request.id}"),

@@ -32,6 +32,7 @@ class BroVoiceService : Service() {
     private var readingAloud = false
     private var pendingPlayback = false
     private var commandMode = false
+    private var followUpThread: String? = null
     private var captureJob: Job? = null
     private var runningCommand: Job? = null
     private var tone: ToneGenerator? = null
@@ -65,7 +66,7 @@ class BroVoiceService : Service() {
                 .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
                 .addAction(Notification.Action.Builder(null, "Stop task", action("CANCEL", 13)).build())
                 .addAction(Notification.Action.Builder(null, "Off", action("OFF", 12)).build()).build()
-            if (Build.VERSION.SDK_INT >= 29) startForeground(12, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) startForeground(12, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
             else startForeground(12, notification)
             androidSession = VoiceSession(this)
             local = QuietWakeListener(this, scope)
@@ -95,6 +96,7 @@ class BroVoiceService : Service() {
     private fun cancelTurn() {
         readingAloud = false
         pendingPlayback = false
+        followUpThread = null
         runningCommand?.cancel()
         runningCommand = null
         stopCapture()
@@ -162,34 +164,36 @@ class BroVoiceService : Service() {
         if (stopped || paused) return
         if (parse(words) == Command.SLEEP) { sleepAfterReply(); return }
         cancelTurn()
-        val command = wakeCommand(words)
-        if (!command.isNullOrBlank()) {
-            execute(command)
-            return
-        }
-        val acknowledgement = if (command != null) "Yes sir." else "Stopped."
-        status.value = acknowledgement.trimEnd('.')
-        app.speaker.say(acknowledgement) { listen(true) }
+        acknowledge(if (wakeCommand(words) != null) "Yes?" else "Stopped.")
+    }
+
+    private fun acknowledge(text: String) {
+        status.value = text
+        app.speaker.say(text) { listen(true) }
     }
 
     private fun armInterruption(playback: Boolean) {
         val allowed: (String) -> Boolean = { phrase ->
-            val prefix = if (phrase.startsWith("hey mate")) "hey mate" else if (wakeCommand(phrase) != null) "bro" else phrase
-            !app.speaker.containsSpokenKeyword(prefix)
+            !playback || VoiceTurnPolicy.playbackInterruption(phrase, app.speaker::containsSpokenKeyword) != null
         }
-        local.start(if (playback) CaptureMode.Barge else CaptureMode.Interrupt, {}, { words, _ -> interrupt(words) },
-            { _, _ ->
-                if (playback && !stopped && !paused && (readingAloud || pendingPlayback || app.speaker.speaking.value))
-                    local.start(CaptureMode.Interrupt, {}, { words, _ -> interrupt(words) }, { _, _ -> }, allowed = allowed)
-            }, allowed = allowed)
+        local.start(if (playback) CaptureMode.Barge else CaptureMode.Interrupt, {}, { words, _ ->
+            val order = if (playback) VoiceTurnPolicy.playbackInterruption(words, app.speaker::containsSpokenKeyword) else words
+            if (order != null) interrupt(order)
+        }, { _, _ -> }, allowed = allowed)
     }
 
     private fun listen(command: Boolean) {
         if (stopped || paused) return
         stopCapture()
+        val tail = app.speaker.remainingPlaybackTail()
+        if (tail > 0L) {
+            captureJob = scope.launch { delay(tail); listen(command) }
+            return
+        }
         val requestedAt = SystemClock.elapsedRealtime()
         status.value = if (command) "Opening command microphone…" else "Opening wake microphone…"
         if (!command) {
+            followUpThread = null
             app.diagnostics.display("", "", "")
             local.start(CaptureMode.Wake, {
                 status.value = "Listening for Bro…"
@@ -201,11 +205,12 @@ class BroVoiceService : Service() {
             }, { message, _ ->
                 status.value = message
                 deactivate(keepStatus = true)
-            })
+            }, allowed = { !app.speaker.speaking.value && app.speaker.remainingPlaybackTail() == 0L })
             return
         }
         val prefs = app.preferences
-        val timeout = if (app.orchestrator.awaitingInput) 30_000 else prefs.commandStartMs
+        val awaitingClarification = app.orchestrator.awaitingVoiceClarification(followUpThread ?: thread)
+        val timeout = prefs.voiceStartWindow(awaitingClarification)
         var readyAt: Long? = null
         fun ready() {
             if (stopped || paused) return
@@ -213,7 +218,7 @@ class BroVoiceService : Service() {
             val first = readyAt == null
             if (first) readyAt = SystemClock.elapsedRealtime()
             commandMode = true
-            status.value = "Ready for your next command"
+            status.value = if (awaitingClarification) "Waiting for your clarification" else "Ready for your next command"
             app.diagnostics.note("Microphone ready · ${SystemClock.elapsedRealtime() - requestedAt} ms")
             app.diagnostics.display("Listening", "", "")
             Log.i("MateVoice", "Command microphone ready ($selectedProvider)")
@@ -316,6 +321,11 @@ class BroVoiceService : Service() {
     // Shared by real recognition results and device regression tests.
     internal fun acceptTranscript(words: String) {
         if (stopped || paused) return
+        if (readingAloud || app.speaker.speaking.value) {
+            VoiceTurnPolicy.playbackInterruption(words, app.speaker::containsSpokenKeyword)?.let(::interrupt)
+            return
+        }
+        if (app.speaker.remainingPlaybackTail() > 0L) return
         val controls = MateControls.active
         if (controls?.awaitingConfirmation == true) {
             val clean = words.trim().lowercase(java.util.Locale.ROOT).trimEnd('.', '!', '?')
@@ -332,11 +342,6 @@ class BroVoiceService : Service() {
         }
         val wake = wakeCommand(words)
         val command = AgentParser.parse(words)
-        if (readingAloud || app.speaker.speaking.value) {
-            if (wake != null || command in listOf(AgentCommand.Stop, AgentCommand.StopReading) || parse(words) == Command.SLEEP)
-                interrupt(words)
-            return
-        }
         val wasListening = commandMode
         if (wake == null && !wasListening) return
         stopCapture()
@@ -346,8 +351,7 @@ class BroVoiceService : Service() {
         if (wake != null) {
             Log.i("MateVoice", "Bro wake phrase detected")
             if (wake.isNotBlank()) { execute(wake); return }
-            status.value = "On your command sir"
-            app.speaker.say("On your command sir") { listen(true) }
+            acknowledge("Yes?")
             return
         }
         execute(words)
@@ -360,14 +364,20 @@ class BroVoiceService : Service() {
         val parsed = AgentParser.parse(words)
         val kind = if (parsed is AgentCommand.Facts) parsed.command.name else parsed.javaClass.simpleName
         Log.i("MateVoice", "Executing command: $kind")
+        val requestThread = followUpThread ?: thread
+        followUpThread = null
         runningCommand = scope.launch {
             armInterruption(playback = false)
-            val reply = try { CommandRunner(app).run(this@BroVoiceService, thread, words, fromVoice = true) }
+            val reply = try { CommandRunner(app).run(this@BroVoiceService, requestThread, words, fromVoice = true) }
                 catch (e: CancellationException) { throw e }
                 catch (_: Exception) { "I couldn’t complete that command. Please try again." }
             runningCommand = null
-            if (!stopped && !paused && !app.reader.play(reply)) respond(reply)
+            if (!stopped && !paused && !app.reader.play(reply)) respond(reply, conversationThread = requestThread)
         }
+    }
+
+    internal fun requestingGemini() {
+        if (!stopped && !paused && runningCommand?.isActive == true) status.value = "Requesting Gemini assistance…"
     }
 
     fun sleepAfterReply() {
@@ -392,9 +402,10 @@ class BroVoiceService : Service() {
         app.speaker.say("Voice activation off.") { finishSleep() }
     }
 
-    fun respond(text: String, followUp: Boolean = true) {
+    fun respond(text: String, followUp: Boolean = true, conversationThread: String? = null) {
         if (stopped || paused) return
         stopCapture()
+        followUpThread = if (followUp) conversationThread ?: thread else null
         status.value = "Speaking…"
         MateControls.active?.showExecution("Speaking…")
         pendingPlayback = true

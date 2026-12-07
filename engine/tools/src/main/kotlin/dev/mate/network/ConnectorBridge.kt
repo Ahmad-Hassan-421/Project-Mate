@@ -1,6 +1,7 @@
 package dev.mate.network
 
 import dev.mate.tools.*
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 
 data class LanHealthResult(
@@ -17,10 +18,11 @@ data class LanHealthResult(
  */
 class RemoteLlmProvider(
     private val endpointUrlProvider: () -> String,
-    private val apiKeyProvider: () -> String,
+    private val apiKeyProvider: (String) -> String,
     private val modelNameProvider: () -> String,
     private val httpClient: SafeHttpClient,
-    private val timeoutMsProvider: () -> Int = { 15_000 }
+    private val timeoutMsProvider: () -> Int = { 15_000 },
+    private val credentialsAvailable: () -> Boolean = { true }
 ) : LlmInferenceProvider {
     override val id: String = "remote-openai-compatible"
     override val displayName: String
@@ -29,7 +31,7 @@ class RemoteLlmProvider(
     override val isAvailable: Boolean
         get() {
             val url = endpointUrlProvider().trim()
-            return url.isNotBlank() && httpClient.gate.canAttempt(url)
+            return credentialsAvailable() && url.isNotBlank() && httpClient.gate.canAttempt(url)
         }
 
     internal fun chatCompletionsUrl(): String {
@@ -58,11 +60,14 @@ class RemoteLlmProvider(
         val url = runCatching { modelsHealthUrl() }.getOrElse { e ->
             return LanHealthResult(false, "On-Device Fallback", 0L, detail = e.message ?: "Configure LAN URL first.")
         }
-        val headers = buildMap {
-            val key = apiKeyProvider().trim()
-            if (key.isNotBlank()) put("Authorization", "Bearer $key")
-        }
         return try {
+            if (!credentialsAvailable()) {
+                return LanHealthResult(false, "Credential unavailable", 0L, detail = "Enter the API key again in Mate.")
+            }
+            val headers = buildMap {
+                val key = apiKeyProvider(url).trim()
+                if (key.isNotBlank()) put("Authorization", "Bearer $key")
+            }
             val resp = httpClient.execute(
                 HttpRequestSpec(
                     url = url,
@@ -91,13 +96,18 @@ class RemoteLlmProvider(
             LanHealthResult(false, "On-Device Fallback", 0L, detail = e.message ?: "Blocked by Privacy Mode.")
         } catch (e: NetworkBlockedException) {
             LanHealthResult(false, "On-Device Fallback", 0L, detail = e.message ?: "Blocked by Network Mode.")
-        } catch (e: Exception) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-            LanHealthResult(false, "On-Device Fallback", latency, detail = "${e.message ?: "Unreachable"}; using on-device fallback.")
+            val detail = if (credentialsAvailable()) "The connection failed. Check the endpoint and TLS configuration."
+                else "Enter the API key again in Mate."
+            LanHealthResult(false, "On-Device Fallback", latency, detail = detail)
         }
     }
 
     override suspend fun generate(request: LlmCompletionRequest): Result<String> = runCatching {
+        check(credentialsAvailable()) { "Credential unavailable." }
         val targetUrl = chatCompletionsUrl()
 
         val payload = JsonCodec.encode(
@@ -110,7 +120,7 @@ class RemoteLlmProvider(
         )
         val headers = buildMap {
             put("Content-Type", "application/json")
-            val key = apiKeyProvider().trim()
+            val key = apiKeyProvider(targetUrl).trim()
             if (key.isNotBlank()) put("Authorization", "Bearer $key")
         }
         val resp = httpClient.execute(
@@ -233,15 +243,17 @@ class McpConnectorClient(
                     val parsed = JsonCodec.parseObject(jsonText).getOrNull()
                     @Suppress("UNCHECKED_CAST")
                     val resObj = parsed?.get("result") as? Map<String, Any?>
+                        ?: return@runCatching ToolResult(false, "The MCP server returned an invalid tool result.")
                     @Suppress("UNCHECKED_CAST")
-                    val contentList = resObj?.get("content") as? List<Map<String, Any?>>
+                    val contentList = resObj["content"] as? List<Map<String, Any?>>
                     val text = contentList?.mapNotNull { it["text"]?.toString() }?.joinToString("\n")?.ifBlank { null }
                         ?: resp.body.take(400)
-                    val isErr = resObj?.get("isError") as? Boolean ?: false
+                    val isErr = resObj["isError"] as? Boolean ?: false
                     ToolResult(!isErr, text)
                 }
             }.getOrElse { ex ->
-                ToolResult(false, ex.message ?: "MCP call failed.", errorCode = "MCP_BLOCKED_OR_FAILED")
+                if (ex is CancellationException) throw ex
+                ToolResult(false, "MCP call could not be completed.", errorCode = "MCP_BLOCKED_OR_FAILED")
             }
         }
     }
@@ -306,9 +318,10 @@ class ConnectorRegistry(
                     .trim()
                     .take(600)
                 if (resp.statusCode in 200..299) ToolResult(true, stripped.ifBlank { "Fetched empty response." })
-                else ToolResult(false, "HTTP ${resp.statusCode} from $url")
+                else ToolResult(false, "Connector returned HTTP ${resp.statusCode}.")
             }.getOrElse { ex ->
-                ToolResult(false, ex.message ?: "Web fetch blocked.", errorCode = "NETWORK_BLOCKED")
+                if (ex is CancellationException) throw ex
+                ToolResult(false, "Web fetch could not be completed.", errorCode = "NETWORK_BLOCKED")
             }
         }
     }
@@ -336,9 +349,10 @@ class ConnectorRegistry(
             val body = params.string("body")
             return runCatching {
                 val resp = httpClient.execute(HttpRequestSpec(url = url, method = method, body = body, toolId = id))
-                ToolResult(resp.statusCode in 200..299, "HTTP ${resp.statusCode}: ${resp.body.take(300)}")
+                ToolResult(resp.statusCode in 200..299, "Connector returned HTTP ${resp.statusCode}.")
             }.getOrElse { ex ->
-                ToolResult(false, ex.message ?: "Webhook blocked.", errorCode = "NETWORK_BLOCKED")
+                if (ex is CancellationException) throw ex
+                ToolResult(false, "Webhook could not be completed.", errorCode = "NETWORK_BLOCKED")
             }
         }
     }

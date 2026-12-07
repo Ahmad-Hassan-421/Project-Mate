@@ -3,10 +3,13 @@ package dev.mate.assistant
 import dev.mate.network.*
 import dev.mate.tools.LlmCompletionRequest
 import dev.mate.tools.LlmInferenceProvider
+import dev.mate.tools.GeminiRestClient
+import dev.mate.tools.GeminiUsageLimitReached
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Coordinates the single mandatory [NetworkPolicyGate], [SafeHttpClient],
@@ -31,13 +34,43 @@ internal class NetworkManager(private val app: MateApp) {
     )
 
     val httpClient = SafeHttpClient(gate)
+    private val policyChanges = AtomicLong()
+    val policyRevision get() = policyChanges.get()
+
+    init {
+        app.preferences.onNetworkPolicyChanged = {
+            policyChanges.incrementAndGet()
+            httpClient.cancelActiveRequests()
+        }
+    }
+
+    val geminiClient = GeminiRestClient(
+        send = { request ->
+            if (request.authorizationCheck?.invoke() == false) throw NetworkBlockedException("Gemini is disabled by policy.")
+            if (!app.geminiBrain.usage.reserve(app.preferences.geminiDailyLimit)) throw GeminiUsageLimitReached()
+            app.geminiBrain.trackRequest { httpClient.execute(request) }
+        },
+        keyProvider = app.preferences::readGeminiApiKey,
+        policyPermits = ::geminiPermitted,
+        policyRevision = { policyRevision },
+        observe = { app.geminiBrain.observe(it) }
+    )
+
+    fun geminiPermitted(): Boolean = app.preferences.geminiConsent && !app.preferences.privacyMode && !app.preferences.geminiOffline &&
+        currentMode() == NetworkMode.ALLOWLISTED_CONNECTORS && GeminiRestClient.HOST in allowlistedHosts()
+
+    fun cancelGeminiRequests() {
+        policyChanges.incrementAndGet()
+        httpClient.cancelActiveRequests(GeminiRestClient.TOOL_ID)
+    }
 
     val remoteLlmProvider = RemoteLlmProvider(
         endpointUrlProvider = { app.preferences.remoteLlmEndpoint },
-        apiKeyProvider = { app.preferences.remoteLlmApiKey },
+        apiKeyProvider = app.preferences::readRemoteLlmApiKey,
         modelNameProvider = { app.preferences.remoteLlmModel },
         httpClient = httpClient,
-        timeoutMsProvider = { app.preferences.remoteLlmTimeoutSec * 1000 }
+        timeoutMsProvider = { app.preferences.remoteLlmTimeoutSec * 1000 },
+        credentialsAvailable = { app.preferences.remoteLlmCredentialStatus != ApiKeyVault.Status.UNAVAILABLE }
     )
 
     val connectors by lazy { ConnectorRegistry(httpClient, app.auton.toolRegistry) }
@@ -77,40 +110,17 @@ internal class NetworkManager(private val app: MateApp) {
         val sensitive = buildSet {
             app.memoryEngine.workingContext.session.lastContact?.let { add(it) }
         }
+        val endpoint = runCatching { java.net.URI(app.preferences.remoteLlmEndpoint) }.getOrNull()
+        val privatePorts = endpoint?.host?.lowercase(java.util.Locale.ROOT)?.trim('[', ']')
+            ?.takeIf(NetworkPolicyGate::isLanOrLoopbackHost)
+            ?.let { host -> endpoint.port.takeIf { it in 1..65535 }?.let { mapOf(host to setOf(it)) } }
+            .orEmpty()
         return NetworkPolicyConfig(
             mode = currentMode(),
             privacyMode = app.preferences.privacyMode,
             allowlistedHosts = allowlistedHosts(),
-            sensitiveTerms = sensitive
+            sensitiveTerms = sensitive,
+            privatePortsByHost = privatePorts
         )
-    }
-}
-
-/**
- * Tries primary providers in order (e.g., RemoteLlmProvider when opt-in enabled -> OnDeviceSlmProvider)
- * and lets LocalLlmEngine fall back to HeuristicFallbackProvider when none succeed.
- */
-internal class ChainedLlmProvider(
-    private val providers: List<LlmInferenceProvider>
-) : LlmInferenceProvider {
-    override val id: String = "chained-llm"
-    override val displayName: String
-        get() = providers.firstOrNull { it.isAvailable }?.displayName ?: "Local SLM"
-    override val isAvailable: Boolean
-        get() = providers.any { it.isAvailable }
-
-    override suspend fun generate(request: LlmCompletionRequest): Result<String> {
-        var lastError: Throwable? = null
-        for (provider in providers) {
-            if (!provider.isAvailable) continue
-            val res = provider.generate(request)
-            if (res.isSuccess) return res
-            lastError = res.exceptionOrNull()
-        }
-        return Result.failure(lastError ?: IllegalStateException("No LLM provider available."))
-    }
-
-    override fun release() {
-        providers.forEach { it.release() }
     }
 }

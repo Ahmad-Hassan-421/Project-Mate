@@ -10,13 +10,16 @@ android {
         applicationId = "dev.mate.assistant"
         minSdk = 26
         targetSdk = 34
-        versionCode = 31
-        versionName = "2.0.1"
-        testInstrumentationRunner = "android.test.InstrumentationTestRunner"
+        versionCode = 32
+        versionName = "2.1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     // With AGP 8.2, let Android extract native libraries on 16 KB page-size devices.
     packaging { jniLibs { useLegacyPackaging = true } }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     sourceSets { getByName("androidTest").assets.srcDir("$projectDir/schemas") }
     composeOptions { kotlinCompilerExtensionVersion = "1.5.8" }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

@@ -19,10 +19,9 @@ internal interface ToolHostCallbacks {
 }
 
 private fun Reply.toToolResult(awaitingInput: Boolean = false): ToolResult = ToolResult(
-    success = completed,
+    outcome = if (awaitingInput && !outcome.dispatched && !outcome.waiting) ExecutionOutcome.NEEDS_INPUT else outcome,
     output = body,
-    dispatched = dispatched,
-    awaitingInput = awaitingInput
+    messageEvidence = messageEvidence
 )
 
 /**
@@ -189,7 +188,7 @@ internal object MateToolRegistrar {
                     "mute" -> AgentCommand.DeviceControl("volume_mute")
                     else -> AgentCommand.DeviceControl("volume_down")
                 }
-            return deviceControl.execute(app, cmd).toToolResult()
+            return deviceControl.execute(app, cmd, showVolumeUi = ctx.scheduledChainId == null).toToolResult()
         }
     }
 
@@ -206,7 +205,7 @@ internal object MateToolRegistrar {
         )
         override val riskTier = RiskTier.T1
         override val executionLayer = ExecutionLayer.INTENT_OR_PROVIDER
-        override val requiresForeground = false
+        override val requiresForeground = true
         override val requiresNetwork = false
 
         override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
@@ -362,17 +361,17 @@ internal object MateToolRegistrar {
             if (ctx.privacyMode) return false
             val cmd = params.rawMap()["command"] as? AgentCommand.Communicate
             if (cmd != null && cmd.kind != CommunicationKind.Message) return false
-            if (cmd?.app != null) return false
+            if (cmd?.app != null || params.string("app")?.isNotBlank() == true) return false
             val recipient = cmd?.recipient ?: params.string("recipient").orEmpty()
             return MateNotificationListener.hasReplyableNotificationFor(recipient)
         }
 
         override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
             val listener = MateNotificationListener.active
-                ?: return ToolResult(false, "Enable Mate notification reader in Android Notification access settings first.", errorCode = "NO_NOTIFICATION_ACCESS")
+                ?: return ToolResult(ExecutionOutcome.WAITING_PERMISSIONS, "Enable Mate notification reader in Android Notification access settings first.", errorCode = "NO_NOTIFICATION_ACCESS")
             val cmd = params.rawMap()["command"] as? AgentCommand.Notifications
                 ?: AgentCommand.Notifications("reply", params.string("recipient"), params.string("message"))
-            return listener.handle(cmd).toToolResult()
+            return listener.handle(cmd, ctx).toToolResult()
         }
     }
 
@@ -395,10 +394,10 @@ internal object MateToolRegistrar {
 
         override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
             val listener = MateNotificationListener.active
-                ?: return ToolResult(false, "Enable Mate notification reader in Android Notification access settings first.", errorCode = "NO_NOTIFICATION_ACCESS")
+                ?: return ToolResult(ExecutionOutcome.WAITING_PERMISSIONS, "Enable Mate notification reader in Android Notification access settings first.", errorCode = "NO_NOTIFICATION_ACCESS")
             val cmd = params.rawMap()["command"] as? AgentCommand.Notifications
                 ?: AgentCommand.Notifications(params.string("action") ?: "read", params.string("recipient"), params.string("message"))
-            return listener.handle(cmd).toToolResult()
+            return listener.handle(cmd, ctx).toToolResult()
         }
     }
 
@@ -416,7 +415,7 @@ internal object MateToolRegistrar {
         override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
             val cmd = params.rawMap()["command"] as? AgentCommand.Communicate
                 ?: AgentCommand.Communicate(CommunicationKind.Dial, params.requiredString("recipient"))
-            return communication.perform(host.androidContext(ctx), cmd, ctx.fromVoice, ctx.scheduledRunId, ctx.recentApp).toToolResult()
+            return communication.perform(host.androidContext(ctx), cmd, ctx).toToolResult()
         }
     }
 
@@ -449,14 +448,7 @@ internal object MateToolRegistrar {
                     message = params.string("message"),
                     app = params.string("app")
                 )
-            return communication.perform(
-                host.androidContext(ctx),
-                cmd,
-                ctx.fromVoice,
-                scheduledRunId = ctx.scheduledRunId,
-                conversationApp = if (ctx.scheduledRunId != null) null else ctx.recentApp,
-                preApproved = (ctx.extras["dagApproved"] as? Boolean) == true
-            ).toToolResult()
+            return communication.perform(host.androidContext(ctx), cmd, ctx).toToolResult()
         }
     }
 
@@ -553,7 +545,7 @@ internal object MateToolRegistrar {
 
         override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
             val cmd = params.rawMap()["command"] as? AgentCommand.Clarify
-            return ToolResult(false, cmd?.question ?: "Could you clarify what you need?")
+            return ToolResult(ExecutionOutcome.NEEDS_CLARIFICATION, cmd?.question ?: "Could you clarify what you need?")
         }
     }
 
@@ -580,8 +572,8 @@ internal object MateToolRegistrar {
             if (!result.completed && !result.dispatched && result.body.startsWith("No accessible element") &&
                 app.preferences.screenshotFallback && !app.preferences.privacyMode
             ) {
-                e.service.stage(ctx.requestId, PhoneAction("click", label))
-                return ToolResult(false, WAITING, dispatched = true)
+                e.service.stage(ctx.requestId, PhoneAction("click", label), ctx.workflowId, ctx.workflowNodeId)
+                return ToolResult(ExecutionOutcome.AWAITING_APPROVAL, WAITING)
             }
             return result.toToolResult(awaitingInput = e.service.explorer.awaitingChoice)
         }

@@ -9,6 +9,7 @@ import android.os.SystemClock
 import android.provider.AlarmClock
 import android.view.KeyEvent
 import dev.mate.commands.AgentCommand
+import dev.mate.commands.ExecutionOutcome
 import dev.mate.commands.Reply
 import java.util.Locale
 
@@ -35,7 +36,7 @@ internal class DeviceControlExecutor(private val app: MateApp) {
         }.getOrNull()
     }
 
-    fun execute(context: Context, cmd: AgentCommand.DeviceControl): Reply {
+    fun execute(context: Context, cmd: AgentCommand.DeviceControl, showVolumeUi: Boolean = true): Reply {
         return when (cmd.kind) {
             "flashlight_on", "flashlight_off", "flashlight_toggle" -> {
                 val manager = app.getSystemService(CameraManager::class.java)
@@ -67,12 +68,13 @@ internal class DeviceControlExecutor(private val app: MateApp) {
                 val now = SystemClock.uptimeMillis()
                 audio.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
                 audio.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
-                Reply(when (cmd.kind) {
-                    "media_play" -> "Media play sent."
-                    "media_pause" -> "Media pause sent."
-                    "media_next" -> "Skipped to next track."
-                    else -> "Returned to previous track."
-                })
+                val action = when (cmd.kind) {
+                    "media_play" -> "play"
+                    "media_pause" -> "pause"
+                    "media_next" -> "next track"
+                    else -> "previous track"
+                }
+                Reply("Requested media $action. Check the player for its current state.", ExecutionOutcome.DISPATCH_REQUESTED)
             }
             "volume_up", "volume_down", "volume_mute" -> {
                 val audio = app.getSystemService(AudioManager::class.java)
@@ -82,7 +84,7 @@ internal class DeviceControlExecutor(private val app: MateApp) {
                     "volume_down" -> AudioManager.ADJUST_LOWER
                     else -> AudioManager.ADJUST_TOGGLE_MUTE
                 }
-                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, if (showVolumeUi) AudioManager.FLAG_SHOW_UI else 0)
                 Reply(when (cmd.kind) {
                     "volume_up" -> "Increased media volume."
                     "volume_down" -> "Decreased media volume."
@@ -100,7 +102,7 @@ internal class DeviceControlExecutor(private val app: MateApp) {
                     return Reply("No clock app is available to set a timer.", false)
                 runCatching { context.startActivity(intent) }
                     .getOrElse { return Reply("Could not open the clock app for the timer.", false) }
-                Reply("Opened timer for $seconds seconds.")
+                Reply("Requested a $seconds-second timer. Check your clock app for confirmation.", ExecutionOutcome.DISPATCH_REQUESTED)
             }
             "set_alarm" -> {
                 val (hour, minute) = parseClockTime(cmd.argument)
@@ -114,9 +116,10 @@ internal class DeviceControlExecutor(private val app: MateApp) {
                     return Reply("No clock app is available to set an alarm.", false)
                 runCatching { context.startActivity(intent) }
                     .getOrElse { return Reply("Could not open the clock app for the alarm.", false) }
-                Reply("Opened alarm for %02d:%02d.".format(Locale.ROOT, hour, minute))
+                Reply("Requested an alarm for %02d:%02d. Check your clock app for confirmation.".format(Locale.ROOT, hour, minute),
+                    ExecutionOutcome.DISPATCH_REQUESTED)
             }
-            else -> Reply("Unsupported device control.", false)
+            else -> Reply("Unsupported device control.", ExecutionOutcome.UNSUPPORTED)
         }
     }
 

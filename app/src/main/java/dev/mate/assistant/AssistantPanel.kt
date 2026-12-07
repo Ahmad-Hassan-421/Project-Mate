@@ -197,14 +197,16 @@ internal class AssistantPanel(private val service: MateControls) {
                 override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                     super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST))
                 }
+
+                override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+                    val action = event.actionMasked
+                    scrollingByTouch = action != android.view.MotionEvent.ACTION_UP &&
+                        action != android.view.MotionEvent.ACTION_CANCEL
+                    return super.dispatchTouchEvent(event)
+                }
             }.apply {
                 addView(body)
                 isFillViewport = false
-                setOnTouchListener { _, event ->
-                    scrollingByTouch = event.actionMasked !in listOf(android.view.MotionEvent.ACTION_UP,
-                        android.view.MotionEvent.ACTION_CANCEL)
-                    false
-                }
             }
             sheet.addView(scroll, LinearLayout.LayoutParams(-1, -2))
             attach(sheet, Gravity.TOP)

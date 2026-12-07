@@ -1,6 +1,9 @@
 package dev.mate.dag
 
+import dev.mate.commands.ExecutionOutcome
+import dev.mate.commands.MessageEvidence
 import dev.mate.tools.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -12,11 +15,13 @@ data class DagExecutionResult(
     val graphId: String,
     val status: DagGraphStatus,
     val summary: String,
-    val awaitingInput: Boolean = false,
-    val needsUnlock: Boolean = false,
     val awaitingApprovalNodeId: String? = null,
-    val nodeOutputs: Map<String, String> = emptyMap()
-)
+    val nodeOutputs: Map<String, String> = emptyMap(),
+    val messageEvidence: MessageEvidence? = null
+) {
+    val awaitingInput get() = status.awaitingInput
+    val needsUnlock get() = status == DagGraphStatus.PAUSED_UNLOCK
+}
 
 /**
  * Persistent, resumable DAG workflow scheduler.
@@ -30,23 +35,47 @@ class DagExecutionEngine(
     private val toolRegistry: ToolRegistry,
     private val subagentRegistry: SubagentRegistry = SubagentRegistry(),
     private val notifyCallback: suspend (String, String) -> Unit = { _, _ -> },
-    private val approvalGate: (suspend (DagNodeSpec, Map<String, Any?>, ToolExecutionContext) -> Boolean)? = null
+    private val approvalGate: (suspend (DagNodeSpec, Map<String, Any?>, ToolExecutionContext) -> Boolean)? = null,
+    private val executionGate: (suspend (DagNodeSpec, ToolExecutionContext) -> ToolResult?)? = null
 ) {
     private val foregroundUiMutex = Mutex()
+    private class GraphLock(val mutex: Mutex = Mutex(), var users: Int = 0)
+    private val graphLocks = mutableMapOf<String, GraphLock>()
+
+    private suspend fun runExclusively(graphId: String, run: suspend () -> DagExecutionResult): DagExecutionResult {
+        val lock = synchronized(graphLocks) {
+            graphLocks.getOrPut(graphId) { GraphLock() }.also { it.users++ }
+        }
+        return try {
+            lock.mutex.withLock { run() }
+        } finally {
+            synchronized(graphLocks) {
+                lock.users--
+                if (lock.users == 0) graphLocks.remove(graphId)
+            }
+        }
+    }
 
     suspend fun submitAndRun(
         graph: DagGraphSpec,
         ctx: ToolExecutionContext,
         approvedNodeIds: Set<String> = emptySet(),
         preUiHook: (suspend (DagNodeSpec) -> Unit)? = null
-    ): DagExecutionResult {
+    ): DagExecutionResult = runExclusively(graph.graphId) {
+        val existing = store.loadGraph(graph.graphId)
+        if (existing != null) {
+            return@runExclusively DagExecutionResult(
+                existing.graphId, existing.status, existing.summary.ifBlank { "Workflow already exists." },
+                nodeOutputs = extractOutputs(existing.nodes)
+            )
+        }
         val validation = DagValidator.validate(graph)
         if (validation.isFailure) {
             val msg = validation.exceptionOrNull()?.message ?: "Invalid workflow graph."
-            return DagExecutionResult(graph.graphId, DagGraphStatus.FAILED, msg)
+            return@runExclusively DagExecutionResult(graph.graphId, DagGraphStatus.FAILED, msg)
         }
         store.saveGraph(graph)
-        return executeStoredGraph(graph.graphId, ctx, approvedNodeIds, preUiHook)
+        executeStoredGraph(graph.graphId, ctx, approvedNodeIds, preUiHook)
     }
 
     suspend fun resumeGraph(
@@ -54,23 +83,39 @@ class DagExecutionEngine(
         ctx: ToolExecutionContext,
         approvedNodeIds: Set<String> = emptySet(),
         rejectedNodeIds: Set<String> = emptySet(),
+        expiredNodeIds: Set<String> = emptySet(),
+        inputResult: ToolResult? = null,
+        screenReviewResult: Pair<String, ToolResult>? = null,
         preUiHook: (suspend (DagNodeSpec) -> Unit)? = null
-    ): DagExecutionResult {
+    ): DagExecutionResult = runExclusively(graphId) {
         val loaded = store.loadGraph(graphId)
-            ?: return DagExecutionResult(graphId, DagGraphStatus.FAILED, "Workflow '$graphId' not found.")
+            ?: return@runExclusively DagExecutionResult(graphId, DagGraphStatus.FAILED, "Workflow '$graphId' not found.")
+        if (loaded.status in setOf(DagGraphStatus.EXPIRED, DagGraphStatus.CANCELLED)) {
+            return@runExclusively DagExecutionResult(graphId, loaded.status, loaded.summary)
+        }
         val validation = DagValidator.validate(loaded)
         if (validation.isFailure) {
-            return DagExecutionResult(graphId, DagGraphStatus.FAILED, validation.exceptionOrNull()?.message ?: "Invalid workflow graph.")
+            return@runExclusively DagExecutionResult(graphId, DagGraphStatus.FAILED, validation.exceptionOrNull()?.message ?: "Invalid workflow graph.")
         }
 
-        // Recover any nodes left RUNNING across process death, or resume paused unlock/approval gates
+        val inputNode = loaded.nodes.singleOrNull { it.status.awaitingInput }
         for (node in loaded.nodes) {
             when {
-                node.id in rejectedNodeIds -> {
+                node.status == DagNodeStatus.AWAITING_APPROVAL && node.outputPayloadJson.isNotBlank() &&
+                    node.id == screenReviewResult?.first -> {
+                    saveToolOutcome(graphId, node, screenReviewResult.second, node.retryCount)
+                }
+                node.status == DagNodeStatus.AWAITING_APPROVAL && node.id in expiredNodeIds -> {
+                    store.updateNode(graphId, node.copy(status = DagNodeStatus.EXPIRED, errorDetail = "Approval expired."))
+                }
+                node.status == DagNodeStatus.AWAITING_APPROVAL && node.id in rejectedNodeIds -> {
                     store.updateNode(
                         graphId,
-                        node.copy(status = DagNodeStatus.FAILED, errorDetail = "Rejected by user.")
+                        node.copy(status = DagNodeStatus.CANCELLED, errorDetail = "Rejected by user.")
                     )
+                }
+                node.id == inputNode?.id && inputResult != null -> {
+                    saveToolOutcome(graphId, node, inputResult, node.retryCount)
                 }
                 node.status == DagNodeStatus.AWAITING_APPROVAL && node.id in approvedNodeIds -> {
                     val nextStatus = if (node.type == DagNodeType.APPROVAL_GATE) {
@@ -86,13 +131,44 @@ class DagExecutionEngine(
                         node.copy(status = nextStatus, outputPayloadJson = outJson, errorDetail = "")
                     )
                 }
-                node.status == DagNodeStatus.RUNNING ||
-                    (node.status == DagNodeStatus.PAUSED_UNLOCK && !ctx.isDeviceLocked) -> {
-                    store.updateNode(graphId, node.copy(status = DagNodeStatus.PENDING))
+                node.status == DagNodeStatus.RUNNING -> {
+                    val recorded = store.recoverDispatch(graphId, node.id)
+                    if (recorded != null) {
+                        saveToolOutcome(graphId, node, recorded, node.retryCount)
+                    } else if (canReplayInterruptedNode(node)) {
+                        store.updateNode(graphId, node.copy(status = DagNodeStatus.PENDING))
+                    } else {
+                        saveToolOutcome(graphId, node, ToolResult(
+                            ExecutionOutcome.OUTCOME_UNKNOWN,
+                            "The action was interrupted. Check the target before authorizing a new attempt."
+                        ), node.retryCount)
+                    }
+                }
+                node.status == DagNodeStatus.PAUSED_UNLOCK ||
+                    ctx.scheduledChainId != null && node.status in setOf(
+                        DagNodeStatus.WAITING_FOREGROUND, DagNodeStatus.WAITING_PERMISSIONS, DagNodeStatus.WAITING_NETWORK
+                    ) -> {
+                    val eligibility = executionGate?.invoke(node, ctx)
+                    if (eligibility != null) {
+                        saveToolOutcome(graphId, node, eligibility, node.retryCount)
+                    } else if (node.status != DagNodeStatus.PAUSED_UNLOCK || !ctx.isDeviceLocked) {
+                        store.updateNode(graphId, node.copy(status = DagNodeStatus.PENDING, errorDetail = ""))
+                    }
                 }
             }
         }
-        return executeStoredGraph(graphId, ctx, approvedNodeIds, preUiHook)
+        executeStoredGraph(graphId, ctx, approvedNodeIds, preUiHook)
+    }
+
+    private fun canReplayInterruptedNode(node: DagNodeSpec): Boolean = when (node.type) {
+        DagNodeType.SUBAGENT_CALL -> false
+        DagNodeType.TOOL_CALL -> {
+            val id = node.toolOrSubagentId
+            id in setOf("cap:send_message", "cap:whatsapp_call", "comms.whatsapp",
+                "comms.notification_reply", "comms.notifications") ||
+                (toolRegistry.get(id)?.riskTier?.let { it < RiskTier.T2 } == true)
+        }
+        else -> true
     }
 
     private suspend fun executeStoredGraph(
@@ -108,76 +184,90 @@ class DagExecutionEngine(
                 ?: return DagExecutionResult(graphId, DagGraphStatus.FAILED, "Workflow disappeared during execution.")
             val nodeMap = graph.nodes.associateBy { it.id }
 
-            // Check if any node explicitly failed or paused
-            val failed = graph.nodes.firstOrNull { it.status == DagNodeStatus.FAILED }
-            if (failed != null) {
-                val msg = failed.errorDetail.ifBlank { "${failed.title} failed." }
-                store.updateGraphStatus(graphId, DagGraphStatus.FAILED, msg)
-                return DagExecutionResult(graphId, DagGraphStatus.FAILED, msg, nodeOutputs = extractOutputs(graph.nodes))
+            val uncertainty = graph.nodes.firstOrNull { it.status == DagNodeStatus.OUTCOME_UNKNOWN }
+                ?: graph.nodes.firstOrNull { it.status.dispatched }
+            if (uncertainty != null) {
+                return finishGraph(graph, uncertainty.status, uncertainty)
             }
-            val pausedUnlock = graph.nodes.firstOrNull { it.status == DagNodeStatus.PAUSED_UNLOCK }
-            if (pausedUnlock != null) {
-                val msg = pausedUnlock.errorDetail.ifBlank { "Waiting for phone unlock." }
-                store.updateGraphStatus(graphId, DagGraphStatus.PAUSED_UNLOCK, msg)
-                return DagExecutionResult(graphId, DagGraphStatus.PAUSED_UNLOCK, msg, needsUnlock = true, nodeOutputs = extractOutputs(graph.nodes))
+            val stopped = graph.nodes.firstOrNull {
+                it.status in setOf(DagNodeStatus.FAILED, DagNodeStatus.CANCELLED, DagNodeStatus.EXPIRED,
+                    DagNodeStatus.UNSUPPORTED, DagNodeStatus.PARTIALLY_COMPLETED)
             }
-            val pausedApproval = graph.nodes.firstOrNull { it.status == DagNodeStatus.AWAITING_APPROVAL }
-            if (pausedApproval != null) {
-                val msg = pausedApproval.errorDetail.ifBlank { "Awaiting approval for ${pausedApproval.title}." }
-                store.updateGraphStatus(graphId, DagGraphStatus.AWAITING_APPROVAL, msg)
-                return DagExecutionResult(
-                    graphId,
-                    DagGraphStatus.AWAITING_APPROVAL,
-                    msg,
-                    awaitingApprovalNodeId = pausedApproval.id,
-                    nodeOutputs = extractOutputs(graph.nodes)
-                )
+            if (stopped != null) {
+                val partial = graph.nodes.any { it.status.verified || it.status == DagNodeStatus.SCHEDULED }
+                return finishGraph(graph, if (partial) DagGraphStatus.PARTIALLY_COMPLETED else stopped.status, stopped)
+            }
+            val waiting = graph.nodes.firstOrNull { it.status.waiting }
+            if (waiting != null) {
+                return finishGraph(graph, waiting.status, waiting)
             }
 
-            // Collect ready PENDING nodes whose dependencies are all terminal (SUCCEEDED or SKIPPED)
             val ready = graph.nodes.filter { node ->
                 node.status == DagNodeStatus.PENDING &&
-                    node.dependsOn.all { depId ->
-                        val depStatus = nodeMap[depId]?.status
-                        depStatus == DagNodeStatus.SUCCEEDED || depStatus == DagNodeStatus.SKIPPED
-                    }
+                    node.dependsOn.all { depId -> nodeMap[depId]?.status?.satisfiesDependency() == true }
             }
 
             if (ready.isEmpty()) {
-                val allTerminal = graph.nodes.all { it.status == DagNodeStatus.SUCCEEDED || it.status == DagNodeStatus.SKIPPED }
-                return if (allTerminal) {
-                    val lastOutput = graph.nodes.lastOrNull { it.status == DagNodeStatus.SUCCEEDED }
-                        ?.let { extractTextOutput(it.outputPayloadJson) }
-                        ?.ifBlank { null }
-                        ?: "Workflow completed."
-                    store.updateGraphStatus(graphId, DagGraphStatus.SUCCEEDED, lastOutput)
-                    DagExecutionResult(graphId, DagGraphStatus.SUCCEEDED, lastOutput, nodeOutputs = extractOutputs(graph.nodes))
-                } else {
-                    val msg = "Workflow stalled with unresolved pending nodes."
-                    store.updateGraphStatus(graphId, DagGraphStatus.FAILED, msg)
-                    DagExecutionResult(graphId, DagGraphStatus.FAILED, msg, nodeOutputs = extractOutputs(graph.nodes))
+                val scheduled = graph.nodes.lastOrNull { it.status == DagNodeStatus.SCHEDULED }
+                val completed = graph.nodes.lastOrNull { it.status.verified }
+                return when {
+                    graph.nodes.any { !it.status.satisfiesDependency() } ->
+                        finishGraph(graph, DagGraphStatus.OUTCOME_UNKNOWN, fallback = "Workflow has unresolved steps.")
+                    scheduled != null -> finishGraph(graph, DagGraphStatus.SCHEDULED, scheduled)
+                    else -> finishGraph(graph, DagGraphStatus.SUCCEEDED, completed, "Workflow completed.")
                 }
             }
 
             // Execute ready sibling wave concurrently (foreground UI nodes acquire foregroundUiMutex)
-            val waveResults = coroutineScope {
+            coroutineScope {
                 ready.map { node ->
                     async { executeSingleNode(graphId, node, nodeMap, ctx, approvedNodeIds, preUiHook) }
                 }.awaitAll()
             }
-
-            // If any node requested interactive input, pause cleanly
-            val interactive = waveResults.firstOrNull { it.awaitingInput }
-            if (interactive != null) {
-                return DagExecutionResult(
-                    graphId,
-                    DagGraphStatus.PAUSED_UNLOCK,
-                    interactive.output,
-                    awaitingInput = true,
-                    nodeOutputs = extractOutputs(store.loadGraph(graphId)?.nodes.orEmpty())
-                )
-            }
         }
+    }
+
+    private fun DagNodeStatus.satisfiesDependency() =
+        verified || this == DagNodeStatus.SKIPPED || this == DagNodeStatus.SCHEDULED
+
+    private suspend fun finishGraph(
+        graph: DagGraphSpec,
+        status: DagGraphStatus,
+        node: DagNodeSpec? = null,
+        fallback: String = status.label
+    ): DagExecutionResult {
+        val summary = node?.errorDetail?.takeIf(String::isNotBlank)
+            ?: node?.let { extractTextOutput(it.outputPayloadJson) }?.takeIf(String::isNotBlank)
+            ?: fallback
+        val message = if (status == DagGraphStatus.PARTIALLY_COMPLETED) "${status.label}. $summary" else summary
+        store.updateGraphStatus(graph.graphId, status, message)
+        val evidence = graph.nodes.mapNotNull {
+            JsonCodec.parseObject(it.outputPayloadJson).getOrNull()?.get("messageEvidence")
+                ?.let { name -> MessageEvidence.entries.firstOrNull { evidence -> evidence.name == name } }
+        }.distinct().singleOrNull()
+        return DagExecutionResult(
+            graph.graphId, status, message,
+            awaitingApprovalNodeId = node?.takeIf {
+                status == DagGraphStatus.AWAITING_APPROVAL && it.outputPayloadJson.isBlank()
+            }?.id,
+            nodeOutputs = extractOutputs(graph.nodes),
+            messageEvidence = evidence
+        )
+    }
+
+    private suspend fun saveToolOutcome(graphId: String, node: DagNodeSpec, result: ToolResult, attempt: Int) {
+        val evidence = JsonCodec.encode(mapOf(
+            "output" to result.output,
+            "success" to result.success,
+            "outcome" to result.outcome.name,
+            "messageEvidence" to result.messageEvidence?.name
+        ))
+        store.updateNode(graphId, node.copy(
+            status = result.outcome,
+            retryCount = attempt,
+            outputPayloadJson = evidence,
+            errorDetail = if (result.success) "" else result.output
+        ))
     }
 
     private suspend fun executeSingleNode(
@@ -195,6 +285,10 @@ class DagExecutionEngine(
             return ToolResult(true, "Skipped")
         }
 
+        executionGate?.invoke(node, ctx)?.let { blocked ->
+            saveToolOutcome(graphId, node, blocked, node.retryCount)
+            return blocked
+        }
         store.updateNode(graphId, node.copy(status = DagNodeStatus.RUNNING))
 
         return when (node.type) {
@@ -237,7 +331,7 @@ class DagExecutionEngine(
                 } else {
                     val reason = "Awaiting approval: ${node.title}"
                     store.updateNode(graphId, node.copy(status = DagNodeStatus.AWAITING_APPROVAL, errorDetail = reason))
-                    ToolResult(false, reason)
+                    ToolResult(ExecutionOutcome.AWAITING_APPROVAL, reason)
                 }
             }
 
@@ -260,12 +354,15 @@ class DagExecutionEngine(
                             graphId,
                             node.copy(status = DagNodeStatus.AWAITING_APPROVAL, errorDetail = reason)
                         )
-                        return ToolResult(false, reason)
+                        return ToolResult(ExecutionOutcome.AWAITING_APPROVAL, reason)
                     }
                 }
-                val execCtx = if (node.id in approvedNodeIds) {
-                    ctx.copy(extras = ctx.extras + ("dagApproved" to true))
-                } else ctx
+                val execCtx = ctx.copy(
+                    workflowId = graphId,
+                    workflowNodeId = node.id,
+                    approvalId = ctx.approvalId.takeIf { node.id in approvedNodeIds },
+                    extras = if (node.id in approvedNodeIds) ctx.extras + ("dagApproved" to true) else ctx.extras
+                )
                 val maxAttempts = node.maxRetries.coerceAtLeast(0) + 1
                 var lastResult = ToolResult(false, "Execution did not run.")
 
@@ -276,41 +373,41 @@ class DagExecutionEngine(
                         return ToolResult(false, reason, needsUnlock = true)
                     }
 
-                    lastResult = if (node.requiresForegroundUi) {
-                        foregroundUiMutex.withLock {
-                            preUiHook?.invoke(node)
-                            invokeToolOrSubagent(node, resolvedParams, execCtx)
+                    lastResult = try {
+                        if (node.requiresForegroundUi) {
+                            foregroundUiMutex.withLock {
+                                preUiHook?.invoke(node)
+                                executionGate?.invoke(node, execCtx)
+                                    ?: invokeToolOrSubagent(node, resolvedParams, execCtx)
+                            }
+                        } else {
+                            executionGate?.invoke(node, execCtx)
+                                ?: invokeToolOrSubagent(node, resolvedParams, execCtx)
                         }
-                    } else {
-                        invokeToolOrSubagent(node, resolvedParams, execCtx)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        store.recoverDispatch(graphId, node.id) ?: if (canReplayInterruptedNode(node)) {
+                            ToolResult(false, "${node.title} stopped before reporting a result.")
+                        } else {
+                            ToolResult(ExecutionOutcome.OUTCOME_UNKNOWN, "${node.title} stopped without reliable outcome evidence.")
+                        }
                     }
 
-                    if (lastResult.needsUnlock) {
-                        store.updateNode(graphId, node.copy(status = DagNodeStatus.PAUSED_UNLOCK, errorDetail = lastResult.output))
-                        return lastResult
-                    }
-                    if (lastResult.success || lastResult.awaitingInput || lastResult.dispatched) {
-                        val outJson = JsonCodec.encode(mapOf("output" to lastResult.output, "success" to lastResult.success))
-                        store.updateNode(
-                            graphId,
-                            node.copy(status = DagNodeStatus.SUCCEEDED, retryCount = attempt, outputPayloadJson = outJson, errorDetail = "")
-                        )
+                    if (lastResult.outcome != ExecutionOutcome.FAILED || attempt == maxAttempts - 1) {
+                        saveToolOutcome(graphId, node, lastResult, attempt)
                         return lastResult
                     }
 
                     if (attempt < maxAttempts - 1) {
                         val nextRetry = attempt + 1
-                        node = node.copy(retryCount = nextRetry, errorDetail = lastResult.output)
+                        node = node.copy(status = DagNodeStatus.RUNNING, retryCount = nextRetry, errorDetail = lastResult.output)
                         store.updateNode(graphId, node)
                         val backoff = (node.retryDelayMs.coerceAtLeast(10L)) * (1L shl attempt)
                         delay(backoff.coerceAtMost(5000L))
                     }
                 }
 
-                store.updateNode(
-                    graphId,
-                    node.copy(status = DagNodeStatus.FAILED, retryCount = maxAttempts - 1, errorDetail = lastResult.output)
-                )
                 lastResult
             }
         }
@@ -323,7 +420,7 @@ class DagExecutionEngine(
     ): ToolResult {
         if (node.type == DagNodeType.SUBAGENT_CALL) {
             val sub = subagentRegistry.get(node.toolOrSubagentId)
-                ?: return ToolResult(false, "Subagent '${node.toolOrSubagentId}' is not registered.", errorCode = "SUBAGENT_MISSING")
+                ?: return ToolResult(ExecutionOutcome.UNSUPPORTED, "Subagent '${node.toolOrSubagentId}' is not registered.", errorCode = "SUBAGENT_MISSING")
             return sub.run(resolvedParams, ctx)
         }
 
@@ -334,13 +431,13 @@ class DagExecutionEngine(
             return res
         }
         val tool = toolRegistry.get(target)
-            ?: return ToolResult(false, "Tool '$target' is not registered.", errorCode = "TOOL_MISSING")
+            ?: return ToolResult(ExecutionOutcome.UNSUPPORTED, "Tool '$target' is not registered.", errorCode = "TOOL_MISSING")
         val validated = tool.parameterSchema.validate(resolvedParams)
         if (validated.isFailure) {
             return ToolResult(false, validated.exceptionOrNull()?.message ?: "Invalid tool parameters.", errorCode = "INVALID_PARAMS")
         }
         if (tool.requiresNetwork && !ctx.allowNetwork) {
-            return ToolResult(false, "Network tool '${tool.id}' blocked in offline mode.", errorCode = "NETWORK_BLOCKED")
+            return ToolResult(ExecutionOutcome.WAITING_NETWORK, "Network tool '${tool.id}' blocked in offline mode.", errorCode = "NETWORK_BLOCKED")
         }
         return tool.execute(validated.getOrThrow(), ctx)
     }

@@ -24,15 +24,24 @@ internal class AppNicknameStore(context: Context) {
         if (pkg.isBlank() || list.isEmpty()) null else pkg to list
     }.toMap()
 
-    fun replaceAll(entries: Map<String, List<String>>) {
+    fun replaceAll(entries: Map<String, List<String>>, durable: Boolean = false): Boolean {
         val ed = store.edit().clear()
         entries.forEach { (pkg, aliases) ->
             val clean = aliases.map { it.trim().lowercase(Locale.ROOT).take(40) }
                 .filter { it.isNotBlank() }.takeLast(6).toSet()
             if (pkg.isNotBlank() && clean.isNotEmpty()) ed.putStringSet(pkg, clean)
         }
+        if (durable) return ed.commit()
         ed.apply()
+        return true
     }
 
     fun clear() { store.edit().clear().apply() }
+
+    fun remove(packageName: String, alias: String) {
+        val remaining = store.getStringSet(packageName, emptySet()).orEmpty() - alias
+        val editor = store.edit()
+        if (remaining.isEmpty()) editor.remove(packageName) else editor.putStringSet(packageName, remaining)
+        editor.apply()
+    }
 }

@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -17,17 +18,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import dev.mate.commands.AutonReasoner
+import dev.mate.memory.BrainCrypto
 import kotlinx.coroutines.launch
-import java.text.DateFormat
-import java.time.Instant
-import java.time.LocalDate
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Date
 
 /**
  * Dot Destination #3 — Mind (Memory, Guard & Tools).
@@ -38,9 +36,7 @@ import java.util.Date
  */
 @Composable
 internal fun MindHubScreen(
-    exchanges: List<Exchange>,
-    stepsProvider: (String) -> kotlinx.coroutines.flow.Flow<List<ExecutionStep>>,
-    onOpenThread: (String) -> Unit,
+    onOpenHistory: (HistorySection) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenFeatures: () -> Unit
 ) {
@@ -58,17 +54,32 @@ internal fun MindHubScreen(
     val scope = rememberCoroutineScope()
 
     var segment by remember { mutableStateOf(0) } // 0 = Memory, 1 = Quiet Guard, 2 = Tools & Privacy
-    var toolsSubPage by remember { mutableStateOf("Overview") } // Overview | Explorer | Chats | Activity
+    var toolsSubPage by remember { mutableStateOf("Overview") }
     var noteDraft by remember { mutableStateOf("") }
-    var chatSearch by remember { mutableStateOf("") }
+    val privacy = remember(prefRevision) { app.preferences.privacyMode }
+    var dataChange by remember { mutableStateOf<DataChange?>(null) }
+    fun confirmData(title: String, text: String, action: String, block: suspend () -> Unit) {
+        dataChange = DataChange(title, text, action, block)
+    }
+    dataChange?.let { change ->
+        ConfirmDataChange(change.title, change.description, change.actionLabel, onDismiss = { dataChange = null }, onConfirm = {
+            dataChange = null
+            scope.launch { change.perform() }
+        })
+    }
     var backupMode by remember { mutableStateOf<String?>(null) } // "EXPORT" | "IMPORT"
     var pendingUri by remember { mutableStateOf<Uri?>(null) }
     var passphrase by remember { mutableStateOf("") }
     var includeRedacted by remember { mutableStateOf(false) }
     var backupStatus by remember { mutableStateOf<String?>(null) }
+    var backupBusy by remember { mutableStateOf(false) }
+    var backupPreview by remember { mutableStateOf<BrainBackupPreview?>(null) }
+    val backupManager = remember(app) { BrainBackupManager(app) }
+    val pendingAliases by dao.observePendingBackupAliases().collectAsState(false)
     var lanUrlDraft by remember { mutableStateOf(app.preferences.remoteLlmEndpoint) }
     var lanModelDraft by remember { mutableStateOf(app.preferences.remoteLlmModel) }
-    var lanKeyDraft by remember { mutableStateOf(app.preferences.remoteLlmApiKey) }
+    var lanKeyDraft by remember { mutableStateOf("") }
+    var lanKeyFeedback by remember { mutableStateOf("") }
     var lanTimeoutSec by remember { mutableStateOf(app.preferences.remoteLlmTimeoutSec) }
     var lanHealth by remember { mutableStateOf<dev.mate.network.LanHealthResult?>(null) }
     var lanTesting by remember { mutableStateOf(false) }
@@ -91,6 +102,7 @@ internal fun MindHubScreen(
         if (uri != null) {
             pendingUri = uri
             passphrase = ""
+            includeRedacted = false
             backupMode = "EXPORT"
         }
     }
@@ -132,8 +144,12 @@ internal fun MindHubScreen(
                 }
                 if (lessons.isNotEmpty() || memories.isNotEmpty()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (lessons.isNotEmpty()) TextButton(onClick = { scope.launch { dao.clearLessons() } }) { Text("Reset lessons") }
-                        if (memories.isNotEmpty()) TextButton(onClick = { scope.launch { dao.clearMemoryChunks() } }) { Text("Clear vector memory") }
+                        if (lessons.isNotEmpty()) TextButton(onClick = {
+                            confirmData("Reset Auton lessons?", "Remove phrase mappings and strategy observations. Notes and schedules are retained.", "Reset lessons") { dao.clearLessons() }
+                        }) { Text("Reset lessons") }
+                        if (memories.isNotEmpty()) TextButton(onClick = {
+                            confirmData("Clear indexed memory?", "Remove indexed memory items. Saved notes remain and can be indexed again.", "Clear memory") { dao.clearMemoryChunks() }
+                        }) { Text("Clear indexed memory") }
                     }
                 }
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -143,13 +159,15 @@ internal fun MindHubScreen(
                             Card(Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
-                                        Text(c.title, style = MaterialTheme.typography.titleSmall)
+                                        Text(if (privacy) "Commitment" else c.title, style = MaterialTheme.typography.titleSmall)
                                         Text(c.status, style = MaterialTheme.typography.labelSmall)
                                     }
                                     if (c.status == "OPEN") {
                                         TextButton(onClick = { scope.launch { dao.updateCommitmentStatus(c.id, "DONE", System.currentTimeMillis()) } }) { Text("Done") }
                                     }
-                                    TextButton(onClick = { scope.launch { dao.deleteCommitment(c.id) } }) { Text("Delete") }
+                                    TextButton(onClick = {
+                                        confirmData("Delete commitment?", "Remove this saved commitment.", "Delete commitment") { dao.deleteCommitment(c.id) }
+                                    }) { Text("Delete") }
                                 }
                             }
                         }
@@ -161,9 +179,11 @@ internal fun MindHubScreen(
                                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text("${mem.type} · ${"%.2f".format(mem.importanceScore)}", style = MaterialTheme.typography.labelMedium, color = MateCyan)
-                                        Text(mem.content, style = MaterialTheme.typography.bodySmall)
+                                        if (!privacy) Text(mem.content, style = MaterialTheme.typography.bodySmall)
                                     }
-                                    TextButton(onClick = { scope.launch { dao.deleteMemoryChunk(mem.id) } }) { Text("Forget") }
+                                    TextButton(onClick = {
+                                        confirmData("Forget indexed memory?", "Remove this indexed item. Any original saved note is retained.", "Forget item") { dao.deleteMemoryChunk(mem.id) }
+                                    }) { Text("Forget") }
                                 }
                             }
                         }
@@ -173,9 +193,9 @@ internal fun MindHubScreen(
                         items(notes, key = { "m_note_${it.id}" }) { n ->
                             Card(Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(n.content, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                    Text(if (privacy) "Saved note" else n.content, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                                     TextButton(onClick = {
-                                        scope.launch {
+                                        confirmData("Delete saved note?", "Remove this note and its indexed memory copy.", "Delete note") {
                                             dao.deleteNote(n.id)
                                             app.memoryEngine.removeNoteMemory(n.content)
                                         }
@@ -190,13 +210,19 @@ internal fun MindHubScreen(
                             Card(Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
-                                        Text("${lesson.kind} · ${lesson.patternKey}", style = MaterialTheme.typography.titleSmall)
-                                        Text(
-                                            if (lesson.kind == "PHRASE_FIX") "Maps to: ${lesson.resolution}" else "Avoids repeat: ${lesson.failureReason}",
+                                        Text(if (privacy) "Auton lesson" else "${lesson.kind} · ${lesson.patternKey}", style = MaterialTheme.typography.titleSmall)
+                                        if (!privacy) Text(
+                                            when (lesson.kind) {
+                                                AutonReasoner.KIND_GEMINI_PHRASE -> "Reviewed phrase for ${lesson.resolution} · ${lesson.successCount} verified uses"
+                                                AutonReasoner.KIND_PHRASE_FIX -> "Maps to ${lesson.resolution}"
+                                                else -> "Avoids repeating ${lesson.failureReason}"
+                                            },
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                     }
-                                    TextButton(onClick = { scope.launch { dao.deleteLesson(lesson.id) } }) { Text("Forget") }
+                                    TextButton(onClick = {
+                                        confirmData("Forget lesson?", "Remove this saved phrase or strategy lesson.", "Forget lesson") { dao.deleteLesson(lesson.id) }
+                                    }) { Text("Forget") }
                                 }
                             }
                         }
@@ -209,54 +235,8 @@ internal fun MindHubScreen(
             1 -> BannedPeopleScreen()
             else -> when (toolsSubPage) {
                 "Explorer" -> ScreenExplorerPanel(onOpenSettings) { toolsSubPage = "Overview" }
-                "Chats" -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { toolsSubPage = "Overview" }) { Text("‹  Back to Tools") }
-                    OutlinedTextField(chatSearch, { chatSearch = it }, label = { Text("Search saved chats") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                    val threads = exchanges.groupBy { it.threadId }.values.filter { group ->
-                        group.any { it.question.contains(chatSearch, true) || it.answer.contains(chatSearch, true) }
-                    }.sortedByDescending { it.last().createdAt }
-                    LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(threads, key = { it.first().threadId }) { group ->
-                            Card(Modifier.fillMaxWidth()) {
-                                TextButton(onClick = { onOpenThread(group.first().threadId) }, modifier = Modifier.fillMaxWidth()) {
-                                    Text(group.first().question, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
-                                }
-                            }
-                        }
-                    }
-                }
-                "Activity" -> Column(Modifier.fillMaxSize()) {
-                    TextButton(onClick = { toolsSubPage = "Overview" }) { Text("‹  Back to Tools") }
-                    LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (exchanges.isEmpty()) item { Text("Send your first command to see activity history here.") }
-                        val zone = ZoneId.systemDefault()
-                        val today = LocalDate.now(zone)
-                        exchanges.asReversed().groupBy { Instant.ofEpochMilli(it.createdAt).atZone(zone).toLocalDate() }.forEach { (day, records) ->
-                            val date = day.format(DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM))
-                            item {
-                                Text(
-                                    when (day) { today -> "Today · $date"; today.minusDays(1) -> "Yesterday · $date"; else -> date },
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                            }
-                            items(records, key = { it.requestId }) { row ->
-                                val state = row.status.ifBlank { if (row.completed) "Completed" else "Failed" }
-                                val stamp = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(row.createdAt))
-                                Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text(row.task, style = MaterialTheme.typography.titleSmall)
-                                        Text(row.answer, style = MaterialTheme.typography.bodySmall)
-                                        Text("$state · ${row.targetPackage} · $stamp", style = MaterialTheme.typography.labelSmall)
-                                        val steps by stepsProvider(row.requestId).collectAsState(emptyList())
-                                        steps.take(4).forEach { s ->
-                                            Text("• ${s.action}: ${s.status}", style = MaterialTheme.typography.labelSmall)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                "Data" -> StoredDataScreen(app, onBack = { toolsSubPage = "Overview" }, onHistory = { onOpenHistory(HistorySection.CHATS) },
+                    onMemory = { segment = 0; toolsSubPage = "Overview" }, onQuietGuard = { segment = 1; toolsSubPage = "Overview" })
                 else -> {
                     val netBadge = remember(prefRevision) { app.network.statusBadge() }
                     val slmStatus = remember(prefRevision) { app.auton.slmProvider.statusSummary() }
@@ -323,6 +303,9 @@ internal fun MindHubScreen(
                             }
                         }
                         item {
+                            GeminiBrainSettings(app, lessons.count { it.kind == AutonReasoner.KIND_GEMINI_PHRASE })
+                        }
+                        item {
                             Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
@@ -333,6 +316,10 @@ internal fun MindHubScreen(
                                             color = if (lanHealth?.ok == true) MateMint else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
+                                    Text(
+                                        "Ask cloud AI sends that question to the configured server. Local context stays on Mate.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
                                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         AssistChip(
                                             onClick = {
@@ -377,12 +364,42 @@ internal fun MindHubScreen(
                                     )
                                     OutlinedTextField(
                                         value = lanKeyDraft,
-                                        onValueChange = { lanKeyDraft = it.take(200); app.preferences.remoteLlmApiKey = it.trim() },
-                                        label = { Text("API Key (optional · Keystore protected)") },
+                                        onValueChange = { lanKeyDraft = it.take(512) },
+                                        label = { Text("API key") },
                                         visualTransformation = PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth()
                                     )
+                                    val credential = remember(prefRevision) { app.preferences.remoteLlmCredentialStatus }
+                                    val credentialLabel = when (credential) {
+                                        ApiKeyVault.Status.EMPTY -> "Optional for servers without authentication."
+                                        ApiKeyVault.Status.STORED -> "API key stored. Sending it requires HTTPS."
+                                        ApiKeyVault.Status.UNAVAILABLE -> "Credential unavailable. Enter the key again."
+                                    }
+                                    Text(lanKeyFeedback.ifBlank { credentialLabel }, style = MaterialTheme.typography.bodySmall)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextButton(
+                                            enabled = lanKeyDraft.isNotBlank(),
+                                            onClick = {
+                                                lanKeyFeedback = if (app.preferences.saveRemoteLlmApiKey(lanKeyDraft)) {
+                                                    "API key saved securely."
+                                                } else "Use a valid HTTPS endpoint and try saving the key again."
+                                                lanKeyDraft = ""
+                                                lanHealth = null
+                                            }
+                                        ) { Text("Save key") }
+                                        TextButton(
+                                            enabled = credential != ApiKeyVault.Status.EMPTY,
+                                            onClick = {
+                                                lanKeyFeedback = if (app.preferences.saveRemoteLlmApiKey("")) {
+                                                    "API key removed."
+                                                } else "Secure storage is unavailable."
+                                                lanKeyDraft = ""
+                                                lanHealth = null
+                                            }
+                                        ) { Text("Remove key") }
+                                    }
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text("Timeout:", style = MaterialTheme.typography.labelMedium)
                                         listOf(10, 15, 30).forEach { sec ->
@@ -398,8 +415,11 @@ internal fun MindHubScreen(
                                             onClick = {
                                                 lanTesting = true
                                                 scope.launch {
-                                                    lanHealth = app.network.remoteLlmProvider.testConnection()
-                                                    lanTesting = false
+                                                    try {
+                                                        lanHealth = app.network.remoteLlmProvider.testConnection()
+                                                    } finally {
+                                                        lanTesting = false
+                                                    }
                                                 }
                                             },
                                             modifier = Modifier.testTag("lan_test_btn")
@@ -425,10 +445,12 @@ internal fun MindHubScreen(
                                     )
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Button(
+                                            enabled = !backupBusy,
                                             onClick = { exportLauncher.launch("mate-brain-backup.matebackup") },
                                             modifier = Modifier.testTag("brain_export_btn")
                                         ) { Text("Export") }
                                         OutlinedButton(
+                                            enabled = !backupBusy,
                                             onClick = { importLauncher.launch(arrayOf("*/*")) },
                                             modifier = Modifier.testTag("brain_import_btn")
                                         ) { Text("Restore") }
@@ -436,6 +458,22 @@ internal fun MindHubScreen(
                                     backupStatus?.let { msg ->
                                         Text(msg, style = MaterialTheme.typography.labelMedium, color = MateMint)
                                     }
+                                    if (pendingAliases) {
+                                        Text("An app nickname restore is pending.", style = MaterialTheme.typography.bodySmall)
+                                        Row {
+                                            TextButton(enabled = !backupBusy, onClick = { scope.launch {
+                                                backupStatus = if (backupManager.recoverAliasRestore()) "App nickname restore finished."
+                                                else "App nicknames changed or storage is unavailable. You can keep the current nicknames."
+                                            } }) { Text("Retry nicknames") }
+                                            TextButton(enabled = !backupBusy, onClick = {
+                                                confirmData("Keep current app nicknames?", "Discard only the pending nickname replacement. Completed restore groups are retained.", "Keep current nicknames") {
+                                                    backupManager.discardPendingAliases()
+                                                    backupStatus = "Pending nickname restore discarded."
+                                                }
+                                            }) { Text("Discard pending") }
+                                        }
+                                    }
+                                    Text("Cross-device sync and remote compute are planned for a future version.", style = MaterialTheme.typography.bodySmall)
                                 }
                             }
                         }
@@ -449,10 +487,13 @@ internal fun MindHubScreen(
                             MindTile("Screen Explorer", "Inspect accessible controls on the active app") { toolsSubPage = "Explorer" }
                         }
                         item {
-                            MindTile("Saved Chats", "Search or switch between conversation threads") { toolsSubPage = "Chats" }
+                            MindTile("Saved Chats", "Search or switch between conversation threads") { onOpenHistory(HistorySection.CHATS) }
                         }
                         item {
-                            MindTile("Activity & Execution Log", "Inspect DAG & ReAct execution steps") { toolsSubPage = "Activity" }
+                            MindTile("Activity history", "Browse prior commands and outcomes") { onOpenHistory(HistorySection.ACTIVITY) }
+                        }
+                        item {
+                            MindTile("Stored data", "Manage local history, memory, permissions and saved records") { toolsSubPage = "Data" }
                         }
                         if (auditEvents.isNotEmpty()) {
                             item { Text("Recent Audit Trail", style = MaterialTheme.typography.titleSmall, color = MateCyan) }
@@ -460,10 +501,10 @@ internal fun MindHubScreen(
                                 Card(Modifier.fillMaxWidth()) {
                                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Column(Modifier.weight(1f)) {
-                                            Text("${ev.riskTier} · ${ev.actionSummary}", style = MaterialTheme.typography.bodySmall)
+                                            Text(if (privacy) "${ev.riskTier} · Audit event" else "${ev.riskTier} · ${ev.actionSummary}", style = MaterialTheme.typography.bodySmall)
                                             Text("${ev.policyDecision} · ${ev.outcomeStatus}", style = MaterialTheme.typography.labelSmall)
                                         }
-                                        if (!ev.undone && ev.undoPayloadJson.isNotBlank()) {
+                                        if (!privacy && !ev.undone && ev.undoPayloadJson.isNotBlank()) {
                                             TextButton(onClick = { scope.launch { app.autonomy.undoAuditEvent(ev.id) } }) { Text("Undo") }
                                         }
                                     }
@@ -483,13 +524,13 @@ internal fun MindHubScreen(
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            if (isExport) "Enter a passphrase (at least 6 characters) to encrypt this snapshot with AES-256-GCM."
+                            if (isExport) "Use a passphrase of at least ${BrainCrypto.MIN_NEW_PASSPHRASE} characters to encrypt this backup with AES-256-GCM."
                             else "Enter the passphrase used to encrypt this .matebackup file.",
                             style = MaterialTheme.typography.bodySmall
                         )
                         OutlinedTextField(
                             value = passphrase,
-                            onValueChange = { passphrase = it },
+                            onValueChange = { passphrase = it.take(BrainCrypto.MAX_PASSPHRASE) },
                             label = { Text("Passphrase") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
@@ -505,7 +546,7 @@ internal fun MindHubScreen(
                 },
                 confirmButton = {
                     Button(
-                        enabled = passphrase.length >= 6,
+                        enabled = !backupBusy && if (isExport) passphrase.length >= BrainCrypto.MIN_NEW_PASSPHRASE else passphrase.isNotEmpty(),
                         onClick = {
                             val targetUri = pendingUri ?: return@Button
                             val secret = passphrase
@@ -514,22 +555,24 @@ internal fun MindHubScreen(
                             backupMode = null
                             pendingUri = null
                             passphrase = ""
+                            backupBusy = true
                             scope.launch {
-                                val manager = BrainBackupManager(app)
-                                val res = runCatching {
-                                    if (exportMode) manager.exportToUri(targetUri, secret, withRedacted)
-                                    else manager.importFromUri(targetUri, secret)
-                                }
-                                backupStatus = res.fold(
-                                    onSuccess = { st ->
-                                        if (exportMode) "Exported ${st.total} items safely (.matebackup)."
-                                        else "Restored ${st.total} items transactionally."
-                                    },
-                                    onFailure = { e -> e.message ?: "Backup operation failed." }
-                                )
+                                try {
+                                    if (exportMode) {
+                                        val stats = backupManager.exportToUri(targetUri, secret, withRedacted)
+                                        backupStatus = "Exported ${stats.total} items to the encrypted backup."
+                                    } else {
+                                        backupPreview = backupManager.previewFromUri(targetUri, secret)
+                                        backupStatus = null
+                                    }
+                                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                    throw cancel
+                                } catch (error: Exception) {
+                                    backupStatus = safeBackupError(error)
+                                } finally { backupBusy = false }
                             }
                         }
-                    ) { Text(if (isExport) "Encrypt & Save" else "Decrypt & Restore") }
+                    ) { Text(if (isExport) "Encrypt & Save" else "Review backup") }
                 },
                 dismissButton = {
                     TextButton(onClick = { backupMode = null; pendingUri = null; passphrase = "" }) {
@@ -538,7 +581,29 @@ internal fun MindHubScreen(
                 }
             )
         }
+        backupPreview?.let { preview ->
+            BrainBackupPreviewDialog(preview, onCancel = { backupPreview = null }, onApply = { selected, confirmed ->
+                backupPreview = null
+                backupBusy = true
+                scope.launch {
+                    try {
+                        val restored = backupManager.restore(preview, selected, confirmed)
+                        backupStatus = if (restored.pendingAliases) "Selected database groups were restored. App nicknames are pending."
+                        else "Restored ${restored.stats.total} items from the selected groups."
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (error: Exception) {
+                        backupStatus = safeBackupError(error)
+                    } finally { backupBusy = false }
+                }
+            })
+        }
     }
+}
+
+private fun safeBackupError(error: Exception): String = when (error) {
+    is IllegalArgumentException, is SecurityException -> error.message ?: "Mate could not verify the backup."
+    else -> "Mate couldn’t complete the backup operation. Check the file and try again."
 }
 
 @Composable

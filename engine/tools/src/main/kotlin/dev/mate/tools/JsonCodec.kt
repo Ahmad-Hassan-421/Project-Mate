@@ -5,6 +5,15 @@ package dev.mate.tools
  * tool schemas, DAG node payloads, and connector descriptors.
  */
 object JsonCodec {
+    fun parseStrictObject(raw: String, maxValues: Int = Int.MAX_VALUE): Result<Map<String, Any?>> = runCatching {
+        val parser = Parser(raw, strict = true, maxValues = maxValues)
+        val parsed = parser.parseValue()
+        parser.skipWhitespace()
+        require(parser.isAtEnd()) { "Trailing characters after JSON object" }
+        @Suppress("UNCHECKED_CAST")
+        parsed as? Map<String, Any?> ?: error("Expected a JSON object")
+    }
+
     fun stripCodeFences(raw: String): String {
         val trimmed = raw.trim()
         if (!trimmed.startsWith("```")) return trimmed
@@ -104,21 +113,23 @@ object JsonCodec {
         append('"')
     }
 
-    private class Parser(private val src: String) {
+    private class Parser(private val src: String, private val strict: Boolean = false, private var maxValues: Int = Int.MAX_VALUE) {
         private var pos = 0
 
         fun isAtEnd(): Boolean = pos >= src.length
 
         fun skipWhitespace() {
-            while (pos < src.length && src[pos].isWhitespace()) pos++
+            while (pos < src.length && if (strict) src[pos] in " \t\r\n" else src[pos].isWhitespace()) pos++
         }
 
-        fun parseValue(): Any? {
+        fun parseValue(depth: Int = 0): Any? {
+            require(depth <= 64) { "JSON nesting limit exceeded" }
+            require(maxValues-- > 0) { "JSON value limit exceeded" }
             skipWhitespace()
             if (pos >= src.length) error("Unexpected end of JSON")
             return when (val c = src[pos]) {
-                '{' -> parseObject()
-                '[' -> parseArray()
+                '{' -> parseObject(depth)
+                '[' -> parseArray(depth)
                 '"' -> parseString()
                 't', 'f' -> parseBoolean()
                 'n' -> parseNull()
@@ -127,7 +138,7 @@ object JsonCodec {
             }
         }
 
-        private fun parseObject(): Map<String, Any?> {
+        private fun parseObject(depth: Int): Map<String, Any?> {
             expect('{')
             val result = LinkedHashMap<String, Any?>()
             skipWhitespace()
@@ -138,9 +149,10 @@ object JsonCodec {
             while (true) {
                 skipWhitespace()
                 val key = parseString()
+                require(!strict || key !in result) { "Duplicate JSON property" }
                 skipWhitespace()
                 expect(':')
-                val value = parseValue()
+                val value = parseValue(depth + 1)
                 result[key] = value
                 skipWhitespace()
                 if (peek(',')) {
@@ -154,7 +166,7 @@ object JsonCodec {
             }
         }
 
-        private fun parseArray(): List<Any?> {
+        private fun parseArray(depth: Int): List<Any?> {
             expect('[')
             val list = ArrayList<Any?>()
             skipWhitespace()
@@ -163,7 +175,7 @@ object JsonCodec {
                 return list
             }
             while (true) {
-                list += parseValue()
+                list += parseValue(depth + 1)
                 skipWhitespace()
                 if (peek(',')) {
                     pos++
@@ -203,7 +215,10 @@ object JsonCodec {
                             else -> error("Invalid escape '\\$esc' at $pos")
                         }
                     }
-                    else -> sb.append(c)
+                    else -> {
+                        require(!strict || c.code >= 0x20) { "Unescaped JSON control character" }
+                        sb.append(c)
+                    }
                 }
             }
             error("Unterminated string")
@@ -246,6 +261,7 @@ object JsonCodec {
                 while (pos < src.length && src[pos].isDigit()) pos++
             }
             val token = src.substring(start, pos)
+            require(!strict || jsonNumber.matches(token)) { "Invalid JSON number" }
             return if (isFloat) token.toDouble() else token.toLong()
         }
 
@@ -258,4 +274,6 @@ object JsonCodec {
             pos++
         }
     }
+
+    private val jsonNumber = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 }

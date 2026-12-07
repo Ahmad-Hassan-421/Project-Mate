@@ -61,36 +61,36 @@ class OnDeviceNeuralEmbeddingProvider(
 
     @Volatile
     private var lastUsedMs: Long = 0L
+    @Volatile
+    private var lastUsedTable: Boolean = false
 
     override val dimensions: Int
         get() = loadedTable?.dims ?: fallback.dimensions
 
-    fun discoverModelFile(): File? {
+    private fun modelFiles(): Sequence<File> {
         return modelDirsProvider().asSequence()
             .filter { it.exists() && it.isDirectory }
             .flatMap { it.listFiles()?.asSequence().orEmpty() }
-            .firstOrNull { file ->
+            .filter { file ->
                 file.isFile && file.length() > 16L &&
                     (file.name.lowercase(Locale.ROOT) in candidateNames || file.extension.lowercase(Locale.ROOT) in setOf("qvec", "onnx", "tflite"))
             }
     }
 
-    fun isNeuralActive(): Boolean = loadedTable != null || (discoverQvecFile() != null && ramHeadroomChecker())
-
-    fun modeLabel(): String = when {
-        loadedTable != null -> "Neural On-Device (${loadedTable!!.file.name})"
-        discoverModelFile() != null && !ramHeadroomChecker() -> "Hybrid Entity-Expanded Fallback (low RAM)"
-        discoverQvecFile() != null -> "Neural On-Device (lazy · ${discoverQvecFile()!!.name})"
-        else -> "Hybrid Entity-Expanded Fallback"
-    }
+    fun isTableInitialized(): Boolean = loadedTable != null
 
     fun statusSummary(): String {
-        val model = discoverModelFile()
+        val table = loadedTable
+        val model = discoverQvecFile()
         return when {
-            loadedTable != null -> "Neural On-Device · ${loadedTable!!.file.name} loaded (${loadedTable!!.vectors.size} tokens)"
-            model == null -> "Hybrid Entity-Expanded Fallback · drop embedder.qvec/.onnx in models/embedder/"
-            !ramHeadroomChecker() -> "Hybrid Entity-Expanded Fallback · ${model.name} paused due to RAM pressure"
-            else -> "Neural On-Device (${model.name} ready) · Fallback armed"
+            table != null -> {
+                val method = if (lastUsedTable) "table + hybrid" else "hybrid fallback"
+                "Embedding table initialized (${table.file.name}, ${table.vectors.size} tokens) · Last embedding: $method"
+            }
+            model != null && !ramHeadroomChecker() -> "Hybrid fallback · Embedding table detected (${model.name}) · low RAM"
+            model != null -> "Hybrid fallback · Embedding table detected (${model.name})"
+            else -> modelFiles().firstOrNull()?.let { "Hybrid fallback · Model file detected (${it.name}) · Inference runtime unavailable" }
+                ?: "Hybrid fallback · No compatible embedding table detected"
         }
     }
 
@@ -104,9 +104,11 @@ class OnDeviceNeuralEmbeddingProvider(
             if (hasNeuralSignal) {
                 val fb = fallback.embed(text)
                 val blended = FloatArray(table.dims) { i -> (0.7f * neuralVec[i]) + (0.3f * fb[i]) }
+                lastUsedTable = true
                 return HybridTfIdfEmbeddingProvider.normalizeL2(blended)
             }
         }
+        lastUsedTable = false
         return fallback.embed(text)
     }
 
@@ -127,7 +129,7 @@ class OnDeviceNeuralEmbeddingProvider(
         return hadLoaded
     }
 
-    private fun discoverQvecFile(): File? = discoverModelFile()?.takeIf {
+    private fun discoverQvecFile(): File? = modelFiles().firstOrNull {
         it.extension.equals("qvec", ignoreCase = true) || hasQvecMagic(it)
     }
 
@@ -140,12 +142,13 @@ class OnDeviceNeuralEmbeddingProvider(
 
     @Synchronized
     private fun ensureLoadedIfEligible(): LoadedQvecTable? {
+        val current = loadedTable
+        val file = current?.file ?: discoverQvecFile() ?: return null
         if (!ramHeadroomChecker()) {
             loadedTable = null
             return null
         }
-        loadedTable?.let { return it }
-        val file = discoverQvecFile() ?: return null
+        if (current != null) return current
         val parsed = runCatching { loadQvecTable(file) }.getOrNull() ?: return null
         loadedTable = parsed
         lastUsedMs = clockMs()
@@ -159,7 +162,7 @@ class OnDeviceNeuralEmbeddingProvider(
             if (header.decodeToString() != MAGIC_QVEC) return null
             val dims = input.readInt()
             val count = input.readInt()
-            if (dims <= 0 || dims > 2048 || count <= 0 || count > 100_000) return null
+            if (dims != fallback.dimensions || count <= 0 || count > 100_000) return null
 
             val vectors = HashMap<String, FloatArray>(count)
             val rawBytes = ByteArray(dims)

@@ -123,6 +123,7 @@ internal class ContextTriggerBus(private val app: MateApp) {
     }
 
     suspend fun runPeriodicSweep(nowMs: Long = System.currentTimeMillis()) {
+        ReminderScheduler.resumeDueChains(app)
         val dao = app.tasksStore.tasks()
         // 1. Check commitments due within 60 minutes
         val openCommitments = dao.activeCommitments().filter { it.status == "OPEN" && it.dueAt > nowMs }

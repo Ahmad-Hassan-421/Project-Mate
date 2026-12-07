@@ -162,12 +162,10 @@ class LocalLlmEngine(
     @Volatile
     private var evictedForMemory: Boolean = false
 
-    fun activeProviderName(): String =
-        if (!evictedForMemory && primaryProvider?.isAvailable == true) primaryProvider.displayName
-        else fallbackProvider.displayName
+    @Volatile
+    private var primaryLastSucceeded: Boolean = false
 
-    fun isUsingPrimaryModel(): Boolean =
-        !evictedForMemory && primaryProvider?.isAvailable == true
+    fun isUsingPrimaryModel(): Boolean = primaryLastSucceeded && !evictedForMemory
 
     suspend fun generate(request: LlmCompletionRequest): Pair<String, String> {
         val now = clockMs()
@@ -175,10 +173,13 @@ class LocalLlmEngine(
         if (!evictedForMemory && primary != null && primary.isAvailable) {
             lastUsedAtMs = now
             val res = runCatching { primary.generate(request) }.getOrElse { Result.failure(it) }
+            (res.exceptionOrNull() as? kotlinx.coroutines.CancellationException)?.let { throw it }
             if (res.isSuccess) {
+                primaryLastSucceeded = true
                 return res.getOrThrow() to primary.displayName
             }
         }
+        primaryLastSucceeded = false
         val fb = fallbackProvider.generate(request).getOrThrow()
         return fb to fallbackProvider.displayName
     }
@@ -188,6 +189,7 @@ class LocalLlmEngine(
         if (lastUsedAtMs > 0L && nowMs - lastUsedAtMs >= idleUnloadMs) {
             primary.release()
             lastUsedAtMs = 0L
+            primaryLastSucceeded = false
             return true
         }
         return false
@@ -196,6 +198,7 @@ class LocalLlmEngine(
     fun evictOnMemoryPressure() {
         evictedForMemory = true
         lastUsedAtMs = 0L
+        primaryLastSucceeded = false
         primaryProvider?.release()
     }
 

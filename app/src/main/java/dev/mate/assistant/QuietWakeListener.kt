@@ -10,6 +10,7 @@ import android.os.SystemClock
 import dev.mate.commands.AgentCommand
 import dev.mate.commands.AgentParser
 import dev.mate.commands.Command
+import dev.mate.commands.VoiceTurnPolicy
 import dev.mate.commands.parse
 import dev.mate.commands.wakeCommand
 import kotlinx.coroutines.*
@@ -45,7 +46,7 @@ internal class QuietWakeListener(private val context: Context, private val scope
 
     @SuppressLint("MissingPermission")
     fun start(mode: CaptureMode, ready: () -> Unit, result: (String, List<String>) -> Unit,
-        failure: (String, Int) -> Unit, timeoutMs: Long = 10_000, silenceMs: Long = 1200,
+        failure: (String, Int) -> Unit, timeoutMs: Long = VoiceTurnPolicy.DEFAULT_COMMAND_START_MS, silenceMs: Long = 1200,
         partial: (String) -> Unit = {}, stage: (String) -> Unit = {}, allowed: (String) -> Boolean = { true },
         acceptCommand: (String, List<String>) -> Boolean = { _, _ -> true }) {
         stop()
@@ -114,8 +115,6 @@ internal class QuietWakeListener(private val context: Context, private val scope
                 microphone.startRecording()
                 check(microphone.recordingState == AudioRecord.RECORDSTATE_RECORDING)
                 val openedAt = SystemClock.elapsedRealtime()
-                var windowStart = openedAt
-                var rejectedRetryUsed = false
                 withContext(Dispatchers.Main.immediate) { ready() }
                 var firstSpeech = 0L
                 var lastLoud = 0L
@@ -198,10 +197,6 @@ internal class QuietWakeListener(private val context: Context, private val scope
                                     return Heard(primary, alternatives)
                             }
                             if (forcedEnd) { decoder.reset(); secondary?.reset() }
-                            if (!rejectedRetryUsed) {
-                                rejectedRetryUsed = true
-                                windowStart = now
-                            }
                             firstSpeech = 0L
                             lastLoud = 0L
                             lastPartial = ""
@@ -231,8 +226,8 @@ internal class QuietWakeListener(private val context: Context, private val scope
                                 return Heard(candidate)
                         }
                     }
-                    if (mode == CaptureMode.Command && firstSpeech == 0L && now - windowStart >= timeoutMs &&
-                        (lastLoud == 0L || now - lastLoud > 500 || now - windowStart >= timeoutMs + 1500))
+                    if (mode == CaptureMode.Command && firstSpeech == 0L && now - openedAt >= timeoutMs &&
+                        (lastLoud == 0L || now - lastLoud > 500 || now - openedAt >= timeoutMs + 1500))
                         return Failure("Command window ended.", 6)
                 }
                 throw CancellationException()

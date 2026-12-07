@@ -13,6 +13,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -44,6 +45,19 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
     var llmModelDraft by remember(prefRevision) { mutableStateOf(prefs.remoteLlmModel) }
     var mcpUrlDraft by remember { mutableStateOf("") }
     var mcpStatus by remember { mutableStateOf("") }
+    var removeStoredRule by remember { mutableStateOf<Long?>(null) }
+    var clearAliases by remember { mutableStateOf(false) }
+    removeStoredRule?.let { id ->
+        ConfirmDataChange("Revoke trust rule?", "Remove this saved authorization. Future actions use the ordinary approval policy.", "Revoke",
+            onDismiss = { removeStoredRule = null }, onConfirm = { removeStoredRule = null; scope.launch { dao.deleteTrustRule(id) } })
+    }
+    if (clearAliases) ConfirmDataChange("Clear custom aliases?", "Remove custom app nicknames and screen control aliases.", "Clear aliases",
+        onDismiss = { clearAliases = false }, onConfirm = {
+            clearAliases = false
+            ScreenElementAliasResolver(app).clear()
+            AppNicknameStore(app).clear()
+            MateControls.active?.explorer?.understanding?.invalidate()
+        })
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TextButton(onClick = onClose) { Text("‹  Back to chat") }
         SettingsGroup("Voice & listening") {
@@ -55,6 +69,9 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
                 MateControls.active?.assistantPanel?.clearTranscript()
             }
             SettingSlider("Command start window", prefs.commandStartMs / 1000f, 5f..20f, 14, { "${it.toInt()} s" }) { prefs.commandStartMs = (it * 1000).toLong() }
+            SettingSlider("Clarification listening window", prefs.clarificationStartMs / 1000f, 5f..45f, 7, { "${it.toInt()} s" }) {
+                prefs.clarificationStartMs = (it * 1000).toLong()
+            }
             SettingSlider("End-of-speech pause", prefs.silenceMs / 1000f, .8f..3f, 10, { "${"%.1f".format(it)} s" }) { prefs.silenceMs = (it * 1000).toLong() }
             Choice("Speech engine", prefs.ttsEngine, listOf("sherpa" to "Mate built-in offline voice", "system" to "Android voice engine"), enabled = !speaking) {
                 prefs.ttsEngine = it
@@ -78,7 +95,10 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
             SettingSlider("Speech pitch", prefs.pitch, .85f..1.15f, 5, { "${"%.2f".format(it)}×" }) { prefs.pitch = it }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 TextButton(enabled = !speaking && !app.reader.running && voices.isNotEmpty(), onClick = {
-                    app.speaker.say("Hello. I’m Mate. This is a preview of your selected voice.")
+                    val preview = "Hello. I’m Mate. This is a preview of your selected voice."
+                    val voiceService = BroVoiceService.active
+                    if (voiceService != null && !voiceService.isPaused) voiceService.respond(preview, followUp = false)
+                    else app.speaker.say(preview)
                 }) { Text("Preview voice") }
                 TextButton(onClick = {
                     notice = runCatching {
@@ -125,13 +145,13 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
                 trustRules.forEach { rule ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("${rule.toolId} · ${rule.scopePattern}", style = MaterialTheme.typography.bodySmall)
+                            Text(if (privacyOn) "Scoped authorization" else "${rule.toolId} · ${rule.scopePattern}", style = MaterialTheme.typography.bodySmall)
                             Text("Tier ${rule.maxRiskTier} · ${if (rule.enabled) "Active" else "Paused"}", style = MaterialTheme.typography.labelSmall)
                         }
-                        Switch(checked = rule.enabled, onCheckedChange = { on ->
+                        Switch(checked = rule.enabled, enabled = !privacyOn, onCheckedChange = { on ->
                             scope.launch { dao.setTrustRuleEnabled(rule.id, on, System.currentTimeMillis()) }
                         })
-                        TextButton(onClick = { scope.launch { dao.deleteTrustRule(rule.id) } }) { Text("Revoke") }
+                        TextButton(onClick = { removeStoredRule = rule.id }) { Text("Revoke") }
                     }
                 }
             }
@@ -139,8 +159,8 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
                 Text("Recent Audit Ledger (${auditEvents.size})", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                 auditEvents.take(5).forEach { ev ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("${ev.riskTier} · ${ev.actionSummary} (${ev.outcomeStatus})", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                        if (!ev.undone && ev.undoPayloadJson.isNotBlank()) {
+                        Text(if (privacyOn) "${ev.riskTier} · ${ev.outcomeStatus}" else "${ev.riskTier} · ${ev.actionSummary} (${ev.outcomeStatus})", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        if (!privacyOn && !ev.undone && ev.undoPayloadJson.isNotBlank()) {
                             TextButton(onClick = { scope.launch { app.autonomy.undoAuditEvent(ev.id) } }) { Text("Undo") }
                         }
                     }
@@ -161,11 +181,7 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
             SettingToggle("Reviewed local screenshot fallback", prefs.screenshotFallback, "Unavailable in Privacy Mode.", enabled = !privacyOn) { prefs.screenshotFallback = it }
             SettingSlider("Preview reading lines", prefs.lines.toFloat(), 1f..10f, 8, { it.toInt().toString() }) { prefs.lines = it.toInt() }
             Text("Say “Show names” or “Show buttons” on a supported screen to label its controls.", style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = {
-                ScreenElementAliasResolver(app).clear()
-                AppNicknameStore(app).clear()
-                MateControls.active?.explorer?.understanding?.invalidate()
-            }) { Text("Clear custom screen aliases") }
+            TextButton(onClick = { clearAliases = true }) { Text("Clear app and screen aliases") }
             TextButton(onClick = {
                 runCatching { context.startActivity(Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
             }) {
@@ -220,7 +236,7 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
         }
         SettingsGroup("General") {
             OutlinedButton(onClick = onFeatures, modifier = Modifier.fillMaxWidth()) { Text("Features") }
-            Text("Mate 2.0.1 · Dot-class Android assistant", style = MaterialTheme.typography.bodyMedium)
+            Text(stringResource(R.string.mate_version, BuildConfig.VERSION_NAME), style = MaterialTheme.typography.bodyMedium)
             if ((app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                 SettingToggle("Voice diagnostics", diagnostics, "Shows timing and stage names for this process.") { diagnostics = it; app.diagnostics.enabled = it }
                 if (diagnostics && !prefs.privacyMode) stages.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }

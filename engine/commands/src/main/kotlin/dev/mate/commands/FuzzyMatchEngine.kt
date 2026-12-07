@@ -98,7 +98,7 @@ object FuzzyMatchEngine {
 }
 
 /** Command-start time is independent of utterance length and provider silence detection. */
-class CommandListeningWindow(private val timeoutMs: Long = 10_000) {
+class CommandListeningWindow(private val timeoutMs: Long = VoiceTurnPolicy.DEFAULT_COMMAND_START_MS) {
     private var readyAt: Long? = null
     var speechStarted: Boolean = false; private set
     fun ready(now: Long) { if (readyAt == null) readyAt = now }

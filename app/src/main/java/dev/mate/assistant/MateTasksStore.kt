@@ -39,7 +39,9 @@ data class ScheduledChainEntity(
     val timeZone: String,
     val status: String = "Scheduled",
     val lastOutput: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    @ColumnInfo(defaultValue = "'RUN_QUIETLY'") val executionMode: String = "RUN_QUIETLY",
+    @ColumnInfo(defaultValue = "0") val expiresAtMs: Long = 0L
 )
 
 @Entity(tableName = "banned_people")
@@ -51,8 +53,14 @@ data class BannedPersonEntity(
     val normalizedKey: String,
     val muteMessages: Boolean = true,
     val autoAnswer: Boolean = true,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    @ColumnInfo(defaultValue = "1") val enabled: Boolean = true
 )
+
+@Entity(tableName = "backup_alias_restore")
+data class BackupAliasRestoreEntity(@PrimaryKey val id: Int = 1, val aliasesJson: String, val previousJson: String)
+
+data class BackupSectionCount(val section: String, val count: Int)
 
 @Entity(tableName = "banned_call_records")
 data class BannedCallRecordEntity(
@@ -196,6 +204,27 @@ data class TaskNodeEntity(
     val outputPayloadJson: String = "",
     val errorDetail: String = "",
     val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "external_dispatches",
+    indices = [
+        Index(value = ["executionId", "nodeId"], unique = true),
+        Index(value = ["outcome"])
+    ]
+)
+data class ExternalDispatchEntity(
+    @PrimaryKey val attemptId: String,
+    val executionId: String,
+    val nodeId: String,
+    val requestId: String,
+    val scheduledChainId: Long?,
+    val approvalId: Long?,
+    val channel: String,
+    val externalActionId: String? = null,
+    val outcome: String,
+    val evidence: String? = null,
+    val updatedAt: Long
 )
 
 @Entity(
@@ -359,23 +388,64 @@ interface TasksDao {
     @Query("SELECT * FROM scheduled_chains WHERE status = 'Pending unlock' ORDER BY triggerAtMs ASC")
     suspend fun pendingUnlockChains(): List<ScheduledChainEntity>
 
-    @Query("SELECT * FROM scheduled_chains WHERE triggerAtMs <= :now AND status IN ('Scheduled', 'Pending unlock', 'Pending controls') ORDER BY triggerAtMs")
+    @Query("""
+        SELECT * FROM scheduled_chains WHERE triggerAtMs <= :now AND
+          (status IN ('Scheduled', 'Pending unlock', 'Pending controls', 'Waiting for network')
+           OR (status = 'Waiting for foreground access' AND executionMode = 'ALLOW_FOREGROUND')
+           OR (status IN ('Waiting for foreground access', 'Awaiting approval', 'Awaiting input', 'Needs clarification') AND expiresAtMs BETWEEN 1 AND :now))
+        ORDER BY triggerAtMs
+    """)
     suspend fun dueChains(now: Long): List<ScheduledChainEntity>
+
+    @Query("SELECT * FROM scheduled_chains WHERE expiresAtMs > 0 AND status IN ('Pending unlock', 'Pending controls', 'Waiting for network', 'Waiting for foreground access', 'Awaiting approval', 'Awaiting input', 'Needs clarification')")
+    suspend fun waitingChainsWithDeadlines(): List<ScheduledChainEntity>
 
     @Insert
     suspend fun insertChain(chain: ScheduledChainEntity): Long
 
-    @Query("UPDATE scheduled_chains SET status = 'Running', lastOutput = 'Executing…' WHERE id = :id AND status IN ('Scheduled', 'Pending unlock', 'Pending controls') AND (:early OR triggerAtMs <= :now)")
+    @Update
+    suspend fun updateChain(chain: ScheduledChainEntity): Int
+
+    @Query("""
+        UPDATE scheduled_chains SET status = 'Running', lastOutput = 'Executing…'
+        WHERE id = :id AND (status IN ('Scheduled', 'Pending unlock', 'Pending controls', 'Waiting for network')
+           OR (status = 'Waiting for foreground access' AND (:early OR executionMode = 'ALLOW_FOREGROUND')))
+          AND (:early OR triggerAtMs <= :now) AND (expiresAtMs = 0 OR expiresAtMs > :now)
+    """)
     suspend fun claimChain(id: Long, now: Long, early: Boolean = false): Int
 
-    @Query("UPDATE scheduled_chains SET status = :status, lastOutput = :output WHERE id = :id AND triggerAtMs <= :now AND status IN ('Scheduled', 'Pending unlock', 'Pending controls')")
-    suspend fun waitForAccess(id: Long, now: Long, status: String, output: String): Int
+    @Query("""
+        UPDATE scheduled_chains SET status = 'Running' WHERE id = :id
+          AND (status IN ('Awaiting approval', 'Awaiting input', 'Needs clarification', 'Pending unlock', 'Pending controls') OR (status = 'Scheduled' AND triggerAtMs <= :now))
+          AND (expiresAtMs = 0 OR expiresAtMs > :now)
+          AND EXISTS (SELECT 1 FROM task_graphs WHERE graphId = :graphId AND scheduledChainId = :id AND status NOT IN ('CANCELLED', 'EXPIRED'))
+    """)
+    suspend fun claimChainForApproval(id: Long, graphId: String, now: Long): Int
 
-    @Query("UPDATE scheduled_chains SET status = :status, lastOutput = :output WHERE id = :id AND status = 'Running'")
+    @Query("UPDATE scheduled_chains SET status = 'Expired', lastOutput = 'The execution deadline passed.' WHERE id = :id AND status IN ('Scheduled', 'Pending unlock', 'Pending controls', 'Waiting for network', 'Waiting for foreground access', 'Awaiting approval', 'Awaiting input', 'Needs clarification')")
+    suspend fun expireChain(id: Long): Int
+
+    @Query("UPDATE task_graphs SET status = 'EXPIRED', summary = 'The execution deadline passed.', updatedAt = :now WHERE scheduledChainId = :id AND status IN ('PENDING', 'PAUSED_UNLOCK', 'WAITING_PERMISSIONS', 'WAITING_NETWORK', 'WAITING_FOREGROUND', 'AWAITING_APPROVAL', 'NEEDS_INPUT', 'NEEDS_CLARIFICATION')")
+    suspend fun expireChainGraph(id: Long, now: Long)
+
+    @Query("UPDATE approval_requests SET status = 'EXPIRED', resolvedAt = :now WHERE status = 'PENDING' AND graphId IN (SELECT graphId FROM task_graphs WHERE scheduledChainId = :id)")
+    suspend fun expireChainApprovals(id: Long, now: Long)
+
+    @Query("UPDATE scheduled_chains SET status = :status, lastOutput = :output WHERE id = :id AND status IN ('Running', 'Awaiting approval', 'Awaiting input', 'Needs clarification')")
     suspend fun finishChain(id: Long, status: String, output: String)
+
+    @Query("""
+        UPDATE scheduled_chains SET status = :status, lastOutput = :output
+        WHERE id = :id AND status IN ('Running', 'Awaiting approval', 'Awaiting input', 'Needs clarification')
+          AND EXISTS (SELECT 1 FROM task_graphs WHERE graphId = :graphId AND scheduledChainId = :id AND status = :graphStatus)
+    """)
+    suspend fun finishChainFromGraph(id: Long, graphId: String, graphStatus: String, status: String, output: String): Int
 
     @Query("UPDATE scheduled_chains SET status = 'Outcome unknown', lastOutput = 'Mate stopped during execution. Check the target app before trying again.' WHERE status = 'Running'")
     suspend fun recoverInterruptedChains(): Int
+
+    @Query("UPDATE scheduled_chains SET status = 'Scheduled', lastOutput = 'Recovering saved workflow.' WHERE status = 'Running' AND EXISTS (SELECT 1 FROM task_graphs WHERE scheduledChainId = scheduled_chains.id)")
+    suspend fun requeueChainsWithSavedGraphs(): Int
 
     @Query("DELETE FROM scheduled_chains WHERE id = :id AND status != 'Running'")
     suspend fun deleteChain(id: Long): Int
@@ -396,6 +466,35 @@ interface TasksDao {
     @Query("DELETE FROM banned_people WHERE id = :id")
     suspend fun deleteBannedPerson(id: Long)
 
+    @Query("UPDATE banned_people SET enabled = :enabled WHERE id = :id")
+    suspend fun setBannedPersonEnabled(id: Long, enabled: Boolean)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun stageBackupAliasRestore(entry: BackupAliasRestoreEntity)
+
+    @Query("SELECT * FROM backup_alias_restore WHERE id = 1")
+    suspend fun pendingBackupAliasRestore(): BackupAliasRestoreEntity?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM backup_alias_restore WHERE id = 1)")
+    fun observePendingBackupAliases(): Flow<Boolean>
+
+    @Query("DELETE FROM backup_alias_restore WHERE id = 1")
+    suspend fun clearBackupAliasRestore()
+
+    @Query("""
+        SELECT 'memories' AS section, COUNT(*) AS count FROM memory_chunks
+        UNION ALL SELECT 'entities', COUNT(*) FROM entity_nodes
+        UNION ALL SELECT 'commitments', COUNT(*) FROM commitments
+        UNION ALL SELECT 'missions', COUNT(*) FROM missions
+        UNION ALL SELECT 'trustRules', COUNT(*) FROM trust_rules
+        UNION ALL SELECT 'lessons', COUNT(*) FROM auton_lessons
+        UNION ALL SELECT 'notes', COUNT(*) FROM notes
+        UNION ALL SELECT 'routines', COUNT(*) FROM routines
+        UNION ALL SELECT 'bannedPeople', COUNT(*) FROM banned_people
+        UNION ALL SELECT 'bannedCallRecords', COUNT(*) FROM banned_call_records
+    """)
+    suspend fun backupSectionCounts(): List<BackupSectionCount>
+
     @Query("SELECT * FROM banned_call_records ORDER BY createdAt DESC")
     fun observeBannedCallRecords(): Flow<List<BannedCallRecordEntity>>
 
@@ -407,6 +506,9 @@ interface TasksDao {
 
     @Query("DELETE FROM banned_call_records")
     suspend fun clearBannedCallRecords()
+
+    @Query("DELETE FROM banned_call_records WHERE id = :id")
+    suspend fun deleteBannedCallRecord(id: Long)
 
     // Auton Self-Learning Lessons
     @Query("SELECT * FROM auton_lessons ORDER BY updatedAt DESC LIMIT 200")
@@ -429,6 +531,15 @@ interface TasksDao {
 
     @Query("DELETE FROM auton_lessons")
     suspend fun clearLessons()
+
+    @Query("SELECT * FROM auton_lessons ORDER BY id")
+    suspend fun allBackupLessons(): List<AutonLessonEntity>
+
+    @Query("DELETE FROM auton_lessons WHERE kind = :kind")
+    suspend fun clearLessonsOfKind(kind: String)
+
+    @Query("DELETE FROM auton_lessons WHERE kind IN ('PHRASE_FIX', 'GEMINI_PHRASE')")
+    suspend fun clearPhraseLessons()
 
     // Layer 2: Vectorized Semantic & Episodic Memory
     @Query("SELECT * FROM memory_chunks WHERE privacyRedacted = 0 ORDER BY lastAccessedAt DESC LIMIT :limit")
@@ -508,8 +619,8 @@ interface TasksDao {
     suspend fun deleteCommitment(id: Long)
 
     // Phase 3: Persistent DAG Task Graphs & Nodes
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertGraph(graph: TaskGraphEntity)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertGraph(graph: TaskGraphEntity): Long
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertNodes(nodes: List<TaskNodeEntity>)
@@ -517,7 +628,7 @@ interface TasksDao {
     @Query("SELECT * FROM task_graphs WHERE graphId = :graphId LIMIT 1")
     suspend fun findGraph(graphId: String): TaskGraphEntity?
 
-    @Query("SELECT * FROM task_graphs WHERE scheduledChainId = :chainId LIMIT 1")
+    @Query("SELECT * FROM task_graphs WHERE scheduledChainId = :chainId ORDER BY createdAt, graphId LIMIT 1")
     suspend fun findGraphByChain(chainId: Long): TaskGraphEntity?
 
     @Query("SELECT * FROM task_graphs ORDER BY updatedAt DESC LIMIT 50")
@@ -528,6 +639,12 @@ interface TasksDao {
 
     @Query("SELECT * FROM task_nodes WHERE graphId = :graphId ORDER BY id ASC")
     suspend fun findNodesForGraph(graphId: String): List<TaskNodeEntity>
+
+    @Query("SELECT * FROM task_nodes WHERE graphId = :graphId ORDER BY id ASC")
+    fun observeNodesForGraph(graphId: String): Flow<List<TaskNodeEntity>>
+
+    @Query("UPDATE task_graphs SET scheduledChainId = NULL WHERE graphId = :graphId")
+    suspend fun detachScheduledGraph(graphId: String)
 
     @Query("UPDATE task_graphs SET status = :status, summary = :summary, updatedAt = :updatedAt WHERE graphId = :graphId")
     suspend fun updateGraphStatus(graphId: String, status: String, summary: String, updatedAt: Long)
@@ -548,6 +665,24 @@ interface TasksDao {
 
     @Query("UPDATE task_graphs SET status = 'PAUSED_UNLOCK', summary = 'Interrupted by restart; ready to resume.', updatedAt = :updatedAt WHERE status = 'RUNNING'")
     suspend fun recoverInterruptedGraphs(updatedAt: Long = System.currentTimeMillis()): Int
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertDispatch(attempt: ExternalDispatchEntity): Long
+
+    @Query("SELECT * FROM external_dispatches WHERE executionId = :executionId AND nodeId = :nodeId")
+    suspend fun findDispatch(executionId: String, nodeId: String): ExternalDispatchEntity?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM external_dispatches WHERE executionId = :graphId)")
+    suspend fun graphHasDispatchAttempt(graphId: String): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM external_dispatches WHERE executionId = :graphId AND outcome = 'RUNNING')")
+    suspend fun graphHasRunningDispatch(graphId: String): Boolean
+
+    @Query("UPDATE external_dispatches SET outcome = :outcome, evidence = :evidence, updatedAt = :now WHERE attemptId = :attemptId AND outcome = 'RUNNING'")
+    suspend fun finishDispatch(attemptId: String, outcome: String, evidence: String?, now: Long): Int
+
+    @Query("UPDATE external_dispatches SET outcome = 'OUTCOME_UNKNOWN', updatedAt = :now WHERE outcome = 'RUNNING'")
+    suspend fun recoverInterruptedDispatches(now: Long): Int
 
     // Phase 4: Trust Rules, Approval Queue, and Immutable Audit Ledger
     @Query("SELECT * FROM trust_rules ORDER BY updatedAt DESC")
@@ -583,20 +718,47 @@ interface TasksDao {
     @Query("SELECT * FROM approval_requests WHERE id = :id LIMIT 1")
     suspend fun findApproval(id: Long): ApprovalRequestEntity?
 
+    @Query("SELECT * FROM approval_requests WHERE graphId = :graphId AND nodeId = :nodeId AND status = 'PENDING' ORDER BY id LIMIT 1")
+    suspend fun findPendingNodeApproval(graphId: String, nodeId: String): ApprovalRequestEntity?
+
+    @Query("SELECT id FROM approval_requests WHERE graphId = :graphId AND status = 'PENDING'")
+    suspend fun pendingGraphApprovalIds(graphId: String): List<Long>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM approval_requests WHERE graphId = :graphId AND status IN ('APPROVED_ONCE', 'APPROVED_RULE'))")
+    suspend fun graphHasApprovedRequest(graphId: String): Boolean
+
+    @Query("""
+        SELECT a.* FROM approval_requests a
+        JOIN task_nodes n ON n.graphId = a.graphId AND n.nodeId = a.nodeId
+        JOIN task_graphs g ON g.graphId = a.graphId
+        WHERE g.status IN ('AWAITING_APPROVAL', 'PAUSED_UNLOCK', 'PENDING')
+          AND n.status IN ('AWAITING_APPROVAL', 'PAUSED_UNLOCK', 'PENDING')
+          AND a.status IN ('APPROVED_ONCE', 'APPROVED_RULE', 'REJECTED', 'EXPIRED')
+          AND a.id = (SELECT MAX(b.id) FROM approval_requests b WHERE b.graphId = a.graphId AND b.nodeId = a.nodeId)
+        ORDER BY a.id
+    """)
+    suspend fun resolvedApprovalsToRecover(): List<ApprovalRequestEntity>
+
     @Query("SELECT * FROM approval_requests WHERE status = 'PENDING' AND expiresAtMs <= :nowMs")
     suspend fun expiredApprovals(nowMs: Long): List<ApprovalRequestEntity>
 
     @Insert
     suspend fun insertApproval(req: ApprovalRequestEntity): Long
 
-    @Query("UPDATE approval_requests SET status = :status, resolvedAt = :resolvedAt WHERE id = :id")
-    suspend fun resolveApprovalStatus(id: Long, status: String, resolvedAt: Long)
+    @Query("UPDATE approval_requests SET status = :status, resolvedAt = :resolvedAt WHERE id = :id AND status = 'PENDING' AND ((:status = 'EXPIRED' AND expiresAtMs <= :resolvedAt) OR (:status != 'EXPIRED' AND expiresAtMs > :resolvedAt))")
+    suspend fun resolveApprovalStatus(id: Long, status: String, resolvedAt: Long): Int
 
     @Query("SELECT * FROM audit_events ORDER BY createdAt DESC LIMIT 150")
     fun observeAuditEvents(): Flow<List<AuditEventEntity>>
 
     @Query("SELECT * FROM audit_events WHERE id = :id LIMIT 1")
     suspend fun findAuditEvent(id: Long): AuditEventEntity?
+
+    @Query("DELETE FROM audit_events WHERE id = :id")
+    suspend fun deleteAuditEvent(id: Long)
+
+    @Query("DELETE FROM audit_events")
+    suspend fun clearAuditEvents()
 
     @Query("SELECT * FROM audit_events WHERE undone = 0 AND undoPayloadJson != '' ORDER BY createdAt DESC LIMIT 1")
     suspend fun latestReversibleAudit(): AuditEventEntity?
@@ -662,18 +824,69 @@ interface TasksDao {
         CommitmentEntity::class,
         TaskGraphEntity::class,
         TaskNodeEntity::class,
+        ExternalDispatchEntity::class,
         TrustRuleEntity::class,
         ApprovalRequestEntity::class,
         AuditEventEntity::class,
         MissionEntity::class,
-        PulseBriefingEntity::class
+        PulseBriefingEntity::class,
+        BackupAliasRestoreEntity::class
     ],
-    version = 5
+    version = 8
 )
 abstract class MateTasksStore : RoomDatabase() {
     abstract fun tasks(): TasksDao
 
     companion object {
+        const val SCHEMA_VERSION = 8
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE banned_people ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("CREATE TABLE IF NOT EXISTS backup_alias_restore (id INTEGER NOT NULL PRIMARY KEY, aliasesJson TEXT NOT NULL, previousJson TEXT NOT NULL)")
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE scheduled_chains ADD COLUMN executionMode TEXT NOT NULL DEFAULT 'RUN_QUIETLY'")
+                db.execSQL("ALTER TABLE scheduled_chains ADD COLUMN expiresAtMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("""UPDATE scheduled_chains SET expiresAtMs = triggerAtMs + 900000 WHERE stepsRaw LIKE '%"kind":"Message"%'""")
+            }
+        }
+
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `external_dispatches` (
+                        `attemptId` TEXT NOT NULL PRIMARY KEY,
+                        `executionId` TEXT NOT NULL,
+                        `nodeId` TEXT NOT NULL,
+                        `requestId` TEXT NOT NULL,
+                        `scheduledChainId` INTEGER,
+                        `approvalId` INTEGER,
+                        `channel` TEXT NOT NULL,
+                        `externalActionId` TEXT,
+                        `outcome` TEXT NOT NULL,
+                        `evidence` TEXT,
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_external_dispatches_executionId_nodeId` ON `external_dispatches` (`executionId`, `nodeId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_external_dispatches_outcome` ON `external_dispatches` (`outcome`)")
+                db.execSQL("UPDATE scheduled_chains SET status = 'Outcome unknown', lastOutput = 'An earlier Mate version was interrupted during execution.' WHERE status = 'Running'")
+                db.execSQL(
+                    """
+                    UPDATE task_nodes SET status = 'OUTCOME_UNKNOWN',
+                        errorDetail = 'An earlier Mate version was interrupted before recording the action outcome.'
+                    WHERE status = 'RUNNING' AND nodeType IN ('TOOL_CALL', 'SUBAGENT_CALL')
+                    """.trimIndent()
+                )
+            }
+        }
+
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(

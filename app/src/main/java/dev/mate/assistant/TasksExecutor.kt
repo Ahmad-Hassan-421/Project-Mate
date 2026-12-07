@@ -1,10 +1,12 @@
 package dev.mate.assistant
 
 import android.content.Context
+import androidx.room.withTransaction
 import dev.mate.commands.*
 import dev.mate.dag.DagBuilder
 import dev.mate.dag.DagValidator
 import dev.mate.tools.JsonCodec
+import dev.mate.tools.ScheduledExecutionMode
 import java.time.ZoneId
 
 /** Executes local Reminders, Notes, and Routines against MateTasksStore. */
@@ -12,21 +14,28 @@ internal class TasksExecutor(private val app: MateApp) {
     private val dao get() = app.tasksStore.tasks()
 
     suspend fun handleScheduledChain(command: AgentCommand.ScheduledChain, conversationApp: String? = null,
-        requestedAt: Long = System.currentTimeMillis()): Reply {
+        requestedAt: Long = System.currentTimeMillis(),
+        executionMode: ScheduledExecutionMode = ScheduledExecutionMode.RUN_QUIETLY,
+        deadlineMinutes: Int? = null,
+        replacing: ScheduledChainEntity? = null
+    ): Reply {
         val zone = ZoneId.systemDefault()
-        val triggerAt = ReminderScheduler.parseTimeSpec(command.timeSpec, requestedAt, zone)
-        if (triggerAt <= 0L) {
+        val triggerAt = if (command.timeSpec.isBlank() && replacing != null) replacing.triggerAtMs
+            else ReminderScheduler.parseTimeSpec(command.timeSpec, requestedAt, zone)
+        if (triggerAt <= requestedAt) {
             return Reply("Specify a valid time like ‘at 3:00 pm’ or ‘in 15 minutes’.", false)
         }
         val steps = command.stepsRaw.map(String::trim).filter(String::isNotBlank)
-        if (steps.isEmpty() || steps.size > DagValidator.MAX_NODES) {
+        val stored = replacing?.takeIf { steps.isEmpty() }
+        val commands = stored?.let { ScheduledPayload.decode(it.stepsRaw) } ?: AgentParser.parseChainSteps(steps)
+        if (commands.isEmpty() || commands.size > DagValidator.MAX_NODES) {
             return Reply("A scheduled workflow needs 1 to ${DagValidator.MAX_NODES} supported commands.", false)
         }
         var explicitApp: String? = null
-        val parsed = AgentParser.parseChainSteps(steps).map { step ->
+        val parsed = commands.map { step ->
             if (!ScheduledPayload.isSupported(step)) return Reply("That step needs interaction or is unsupported in a scheduled task.", false)
             if (step is AgentCommand.Open) explicitApp = step.name
-            if (step is AgentCommand.Communicate) {
+            if (step is AgentCommand.Communicate && stored == null) {
                 val name = step.app ?: explicitApp ?: CommunicationPolicy.appPackage(conversationApp)
                     ?: app.preferences.defaultMessagingApp.ifBlank { return Reply("Which app should I use? Say ‘Open WhatsApp and send…’ to schedule it.", false) }
                 val pkg = CommunicationPolicy.appPackage(name)
@@ -53,41 +62,54 @@ internal class TasksExecutor(private val app: MateApp) {
             }
         }.take(100)
         val entity = ScheduledChainEntity(
-            title = title,
-            stepsRaw = ScheduledPayload.encode(steps, parsed),
+            title = stored?.title ?: title,
+            stepsRaw = stored?.stepsRaw ?: ScheduledPayload.encode(steps, parsed),
             triggerAtMs = triggerAt,
             timeZone = zone.id,
             status = "Scheduled",
-            createdAt = requestedAt
+            createdAt = requestedAt,
+            executionMode = executionMode.name,
+            expiresAtMs = (deadlineMinutes ?: 15.takeIf { ScheduledPayload.hasOutgoingAction(parsed) })
+                ?.let { triggerAt + it.coerceIn(1, 120) * 60_000L } ?: 0L
         )
-        val id = dao.insertChain(entity)
-        val dag = DagBuilder.fromCommands(
-            graphId = "chain-$id",
-            title = title,
-            commands = parsed,
-            reasonerV2 = app.auton.reasonerV2,
-            registry = app.auton.toolRegistry
-        )
-        RoomDagStoreAdapter(app).saveGraphWithChain(dag, scheduledChainId = id)
-        ReminderScheduler.scheduleChain(app, entity.copy(id = id))
+        app.orchestrator.ensureToolsRegistered()
+        if (replacing != null) return ScheduledMissionEditor(app).replace(replacing, entity, parsed)
+        val id = app.tasksStore.withTransaction {
+            val chainId = dao.insertChain(entity)
+            val dag = DagBuilder.fromCommands(
+                graphId = "chain-$chainId",
+                title = title,
+                commands = parsed,
+                reasonerV2 = app.auton.reasonerV2,
+                registry = app.auton.toolRegistry
+            )
+            RoomDagStoreAdapter(app).saveGraphWithChain(dag, scheduledChainId = chainId)
+            chainId
+        }
+        val alarm = ReminderScheduler.scheduleChain(app, entity.copy(id = id))
         val whenLabel = ReminderScheduler.formatTrigger(triggerAt, zone)
-        val timing = if (ReminderScheduler.exactAlarmsAllowed(app)) "" else " Android may delay it without exact-alarm access."
-        return Reply("Scheduled for $whenLabel. $title.$timing")
+        val expiry = entity.expiresAtMs.takeIf { it > 0L }
+            ?.let { " The execution deadline is ${ReminderScheduler.formatTrigger(it, zone)}." }.orEmpty()
+        return Reply("Scheduled for $whenLabel. ${executionMode.label}. ${alarm.description}$expiry", ExecutionOutcome.SCHEDULED)
     }
 
     suspend fun handleScheduledBatch(
         command: AgentCommand.ScheduledBatch,
         conversationApp: String? = null,
-        requestedAt: Long = System.currentTimeMillis()
+        requestedAt: Long = System.currentTimeMillis(),
+        executionMode: ScheduledExecutionMode = ScheduledExecutionMode.RUN_QUIETLY,
+        deadlineMinutes: Int? = null
     ): Reply {
         val bodies = mutableListOf<String>()
-        var allOk = true
+        val outcomes = mutableListOf<ExecutionOutcome>()
         for (chain in command.chains) {
-            val r = handleScheduledChain(chain, conversationApp, requestedAt)
+            val r = handleScheduledChain(chain, conversationApp, requestedAt, executionMode, deadlineMinutes)
             bodies += r.body
-            if (!r.completed) allOk = false
+            outcomes += r.outcome
         }
-        return Reply(bodies.joinToString("\n"), completed = allOk)
+        val outcome = outcomes.distinct().singleOrNull()
+            ?: if (ExecutionOutcome.SCHEDULED in outcomes) ExecutionOutcome.PARTIALLY_COMPLETED else ExecutionOutcome.FAILED
+        return Reply(bodies.joinToString("\n"), outcome)
     }
 
     suspend fun handleReminder(command: AgentCommand.Reminder): Reply {
@@ -150,7 +172,7 @@ internal class TasksExecutor(private val app: MateApp) {
                 app.memoryEngine.trackCommitment(title = title, dueAtMs = triggerAt, sourceRef = "reminder:$id")
                 if (triggerAt > 0L) {
                     ReminderScheduler.schedule(app, entity.copy(id = id))
-                    Reply("Reminder saved for ${ReminderScheduler.formatTrigger(triggerAt, zone)}: $title.")
+                    Reply("Reminder saved for ${ReminderScheduler.formatTrigger(triggerAt, zone)}: $title.", ExecutionOutcome.SCHEDULED)
                 } else {
                     Reply("Saved unscheduled reminder: $title.")
                 }

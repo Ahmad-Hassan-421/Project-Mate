@@ -1,7 +1,9 @@
 package dev.mate.assistant
 
+import androidx.room.withTransaction
 import dev.mate.dag.*
 import dev.mate.tools.JsonCodec
+import dev.mate.tools.ToolResult
 
 /** Room-backed [DagStoreAdapter] persisting task graphs & nodes across crashes and reboots. */
 internal class RoomDagStoreAdapter(private val app: MateApp) : DagStoreAdapter {
@@ -12,8 +14,14 @@ internal class RoomDagStoreAdapter(private val app: MateApp) : DagStoreAdapter {
     }
 
     suspend fun saveGraphWithChain(graph: DagGraphSpec, scheduledChainId: Long?) {
+        app.tasksStore.withTransaction {
+            insertGraphAndNodes(graph, scheduledChainId)
+        }
+    }
+
+    private suspend fun insertGraphAndNodes(graph: DagGraphSpec, scheduledChainId: Long?) {
         val now = System.currentTimeMillis()
-        dao.insertGraph(
+        val inserted = dao.insertGraph(
             TaskGraphEntity(
                 graphId = graph.graphId,
                 title = graph.title,
@@ -25,6 +33,7 @@ internal class RoomDagStoreAdapter(private val app: MateApp) : DagStoreAdapter {
                 originDeviceId = DeviceIdentity.id(app)
             )
         )
+        if (inserted == -1L) return
         val entities = graph.nodes.map { node ->
             TaskNodeEntity(
                 graphId = graph.graphId,
@@ -53,12 +62,15 @@ internal class RoomDagStoreAdapter(private val app: MateApp) : DagStoreAdapter {
     override suspend fun loadGraph(graphId: String): DagGraphSpec? {
         val g = dao.findGraph(graphId) ?: return null
         val nodes = dao.findNodesForGraph(graphId).map { it.toSpec() }
+        val status = runCatching { DagGraphStatus.valueOf(g.status) }.getOrDefault(DagGraphStatus.OUTCOME_UNKNOWN)
+        val unverifiedLegacySuccess = status == DagGraphStatus.SUCCEEDED &&
+            nodes.any { it.status == DagNodeStatus.OUTCOME_UNKNOWN }
         return DagGraphSpec(
             graphId = g.graphId,
             title = g.title,
             nodes = nodes,
-            status = runCatching { DagGraphStatus.valueOf(g.status) }.getOrDefault(DagGraphStatus.PENDING),
-            summary = g.summary
+            status = if (unverifiedLegacySuccess) DagGraphStatus.OUTCOME_UNKNOWN else status,
+            summary = if (unverifiedLegacySuccess) "An earlier step lacks reliable outcome evidence." else g.summary
         )
     }
 
@@ -83,6 +95,11 @@ internal class RoomDagStoreAdapter(private val app: MateApp) : DagStoreAdapter {
         )
     }
 
+    override suspend fun recoverDispatch(graphId: String, nodeId: String): ToolResult? =
+        app.dispatches.priorResult(graphId, nodeId)?.let {
+            ToolResult(it.outcome, it.body, messageEvidence = it.messageEvidence)
+        }
+
     private fun TaskNodeEntity.toSpec() = DagNodeSpec(
         id = nodeId,
         type = runCatching { DagNodeType.valueOf(nodeType) }.getOrDefault(DagNodeType.TOOL_CALL),
@@ -96,11 +113,27 @@ internal class RoomDagStoreAdapter(private val app: MateApp) : DagStoreAdapter {
         maxRetries = maxRetries,
         retryDelayMs = retryDelayMs,
         requiresForegroundUi = requiresForegroundUi,
-        status = runCatching { DagNodeStatus.valueOf(status) }.getOrDefault(DagNodeStatus.PENDING),
+        status = compatibleOutcome(),
         retryCount = retryCount,
         outputPayloadJson = outputPayloadJson,
         errorDetail = errorDetail
     )
+
+    private fun TaskNodeEntity.compatibleOutcome(): DagNodeStatus {
+        val saved = runCatching { DagNodeStatus.valueOf(status) }.getOrDefault(DagNodeStatus.OUTCOME_UNKNOWN)
+        if (saved != DagNodeStatus.SUCCEEDED) return saved
+        val result = JsonCodec.parseObject(outputPayloadJson).getOrNull().orEmpty()
+        val args = JsonCodec.parseObject(inputTemplateJson).getOrNull().orEmpty()
+        val legacyExternal = when (toolOrSubagentId) {
+            "cap:send_message", "cap:whatsapp_call", "comms.notification_reply" -> true
+            "comms.whatsapp" -> !args["kind"].toString().equals("OpenContact", ignoreCase = true)
+            "comms.notifications" -> args["action"] == "reply"
+            else -> false
+        }
+        return if (result["success"] == false || (result["outcome"] == null && legacyExternal)) {
+            DagNodeStatus.OUTCOME_UNKNOWN
+        } else saved
+    }
 
     private fun decodeStringList(json: String): List<String> =
         JsonCodec.parseArray(json).getOrNull()?.mapNotNull { it?.toString() }.orEmpty()

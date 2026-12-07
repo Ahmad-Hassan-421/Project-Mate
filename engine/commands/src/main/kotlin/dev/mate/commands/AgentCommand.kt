@@ -20,7 +20,7 @@ sealed interface AgentCommand {
     data class Compound(val actions: List<AgentCommand>) : AgentCommand
     data class ScheduledChain(val stepsRaw: List<String>, val timeSpec: String, val rawInput: String) : AgentCommand
     data class ScheduledBatch(val chains: List<ScheduledChain>) : AgentCommand
-    data class Clarify(val question: String) : AgentCommand
+    data class Clarify(val question: String, val missing: Set<String> = emptySet()) : AgentCommand
     data class Ban(val action: String, val kind: String, val target: String = "") : AgentCommand
     data class Calculate(val expression: String) : AgentCommand
     data class Reminder(val action: String, val text: String? = null, val timeSpec: String? = null) : AgentCommand
@@ -43,15 +43,21 @@ sealed interface AgentCommand {
 }
 
 object AgentParser {
-    fun parseMatched(raw: String, fuzzy: Boolean, threshold: Double, margin: Double): AgentCommand {
-        val parsed = parse(raw)
-        if (parsed !is AgentCommand.Unknown || !fuzzy) return parsed
+    fun parseMatched(raw: String, fuzzy: Boolean, threshold: Double, margin: Double): AgentCommand =
+        interpretMatched(raw, fuzzy, threshold, margin).command
+
+    internal fun interpretMatched(raw: String, fuzzy: Boolean, threshold: Double, margin: Double): LocalParse {
+        var provider = InterpretationProvider.RULES
+        val command = parseLocal(raw) { provider = InterpretationProvider.HEURISTIC }
+        val parsed = LocalParse(command, provider)
+        if (command !is AgentCommand.Unknown || !fuzzy) return parsed
         val parts = raw.trim().split(Regex("\\s+"), limit = 2)
         if (parts.size != 2) return parsed
         val heads = listOf("open", "launch", "click", "tap", "select", "choose", "scroll", "swipe")
         val match = FuzzyMatchEngine.rank(parts[0], heads.map { MatchCandidate(it, listOf(it)) },
             threshold = threshold, margin = margin).selected ?: return parsed
-        return parse(match.candidate.id + " " + parts[1])
+        val candidate = parse(match.candidate.id + " " + parts[1])
+        return if (candidate is AgentCommand.Unknown) parsed else LocalParse(candidate, InterpretationProvider.HEURISTIC)
     }
 
     private val compoundLookahead = "(?:open|launch|start|click|tap|press|select|choose|type|write|replace|scroll|swipe|go|enable|disable|check|uncheck|expand|collapse|close|search|read|back|home|enter|submit|repeat|stop|message|whatsapp|text|send|dial|remind|note|turn|pause|play|next|previous|volume|mute|unmute|ban|unban|add|remove|put|show|list)"
@@ -62,11 +68,24 @@ object AgentParser {
     private val multiTimedBoundary = Regex("(${TimeScheduleParser.timeExpression})\\s*(?:,\\s*(?:(?:and then|then|and)\\s+)?|\\s*(?:;|\\n)\\s*|\\s+(?:and then|then|and)\\s+)(.+)$", scheduleFlags)
     private val unsupportedDelay = Regex("\\b(?:in|after|with)\\s+[\\p{L}\\d -]{1,32}\\s+(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?)\\b|\\bfrom now[.!?]*$", RegexOption.IGNORE_CASE)
     private val separator = Regex("(?:,\\s*(?:(?:and then|then|and)\\s+)?|\\s*(?:;|->)\\s*|\\s+(?:and then|then|and)\\s+)(?=$compoundLookahead\\b)", RegexOption.IGNORE_CASE)
+    private val literalHead = Regex("^(?:type|enter|input|write|dictate|append|replace|note|remember|take a note|add (?:a )?note|search|google|ask|cloud ai|tell me)\\b", RegexOption.IGNORE_CASE)
 
     fun splitChain(raw: String): List<String> {
         val steps = mutableListOf<String>()
         var start = 0
+        var scanned = 0
+        var closingQuote: Char? = null
         for (boundary in separator.findAll(raw)) {
+            while (scanned < boundary.range.first) {
+                val char = raw[scanned++]
+                if (char == closingQuote) closingQuote = null
+                else if (closingQuote == null) closingQuote = when (char) {
+                    '"' -> '"'
+                    '“' -> '”'
+                    else -> null
+                }
+            }
+            if (closingQuote != null) continue
             if (CommunicationPolicy.startsMessage(raw.substring(start))) break
             steps.add(raw.substring(start, boundary.range.first).trim())
             start = boundary.range.last + 1
@@ -74,8 +93,10 @@ object AgentParser {
         return (steps + raw.substring(start).trim()).filter(String::isNotBlank)
     }
 
-    fun parseChainSteps(pieces: List<String>): List<AgentCommand> = pieces.mapIndexed { index, piece ->
-        val command = parse(piece)
+    fun parseChainSteps(pieces: List<String>): List<AgentCommand> = parseChainSteps(pieces, ::parse)
+
+    private fun parseChainSteps(pieces: List<String>, parseStep: (String) -> AgentCommand): List<AgentCommand> = pieces.mapIndexed { index, piece ->
+        val command = parseStep(piece)
         if (index > 0 && command is AgentCommand.Search && command.query != null &&
             piece.startsWith("search", true) && !piece.startsWith("search google", true)) {
             AgentCommand.AppSearch(command.query)
@@ -102,8 +123,8 @@ object AgentParser {
         return clauses
     }
 
-    private fun extractSingleScheduledChain(input: String): AgentCommand? {
-        if (input.startsWith("remind me", true) || input.startsWith("set alarm", true) ||
+    private fun extractSingleScheduledChain(input: String, onHeuristic: () -> Unit): AgentCommand? {
+        if (input.startsWith("remind me", true) || input.startsWith("i need you to remind me", true) || input.startsWith("set alarm", true) ||
             input.startsWith("set an alarm", true) || input.startsWith("set timer", true) ||
             input.startsWith("set a timer", true) || input.startsWith("type ", true) ||
             input.startsWith("enter ", true) || input.startsWith("write ", true)) return null
@@ -114,7 +135,9 @@ object AgentParser {
             it.groupValues[1].trim() to it.groupValues[2].trim()
         }
         val (body, timeSpec) = matchPair ?: return null
-        val steps = splitChain(body)
+        val ordered = SpokenCommandPatterns.orderedSteps(body)
+        if (ordered != null) onHeuristic()
+        val steps = ordered?.flatMap(::splitChain) ?: splitChain(body)
         if (steps.isEmpty() || steps.size > 40) return null
         if (!isLeading) {
             val last = steps.last()
@@ -126,41 +149,58 @@ object AgentParser {
                 return AgentCommand.Clarify("Is “$timeSpec” when I should send it, or part of the message? Put the exact message in quotes.")
             }
         }
-        val parsed = parseChainSteps(steps)
+        val parsed = parseChainSteps(steps) { parseLocal(it, onHeuristic) }
         if (parsed.any { it is AgentCommand.Unknown || it is AgentCommand.Clarify || it is AgentCommand.ScheduledChain || it is AgentCommand.ScheduledBatch })
             return AgentCommand.Clarify("Give a supported command with all required details and a valid time.")
+        if (TimeScheduleParser.parseTimeSpec(timeSpec, 0L, java.time.ZoneOffset.UTC) <= 0L)
+            return AgentCommand.Clarify("Give a valid future time for the workflow.")
         return AgentCommand.ScheduledChain(steps, timeSpec, input)
     }
 
-    private fun extractScheduledChain(input: String): AgentCommand? {
+    private fun extractScheduledChain(input: String, onHeuristic: () -> Unit): AgentCommand? {
         val timedClauses = splitTimedClauses(input)
         if (timedClauses.size >= 2) {
-            val parsedClauses = timedClauses.mapNotNull(::extractSingleScheduledChain)
+            val parsedClauses = timedClauses.mapNotNull { extractSingleScheduledChain(it, onHeuristic) }
             if (parsedClauses.size == timedClauses.size && parsedClauses.all { it is AgentCommand.ScheduledChain }) {
                 return AgentCommand.ScheduledBatch(parsedClauses.filterIsInstance<AgentCommand.ScheduledChain>())
             }
         }
-        return extractSingleScheduledChain(input)
+        return extractSingleScheduledChain(input, onHeuristic)
     }
 
-    fun parse(raw: String): AgentCommand {
+    fun parse(raw: String): AgentCommand = parseLocal(raw) {}
+
+    internal fun prepare(raw: String): String = raw.trim()
+        .replace(Regex("^(?:hey[ ,]+mate|mate|bro)[ ,.!?]+", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("^(?:(?:please|can you|could you|would you)\\s+)+", RegexOption.IGNORE_CASE), "")
+        .trim()
+
+    private fun parseLocal(raw: String, onHeuristic: () -> Unit): AgentCommand {
         val trimmed = raw.trim()
-        val prepared = trimmed.replace(Regex("^(?:hey[ ,]+mate|mate|bro)[ ,.!?]+", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("^(?:(?:please|can you|could you|would you)\\s+)+", RegexOption.IGNORE_CASE), "")
-            .trim()
+        val prepared = prepare(raw)
         if (prepared.isEmpty() && trimmed.replace(Regex("[.!?]+$"), "")
                 .matches(Regex("^(?:hey[ ,]+mate|mate|bro)$", RegexOption.IGNORE_CASE))) {
             return AgentCommand.Facts(Command.HELLO)
         }
         CommandRegistry.exact(prepared)?.let { return it }
         SemanticIntentEngine.parseAlias(prepared)?.let { return it }
-        extractScheduledChain(prepared)?.let { return it }
+        extractScheduledChain(prepared, onHeuristic)?.let { return it }
+        val spoken = if (CommunicationPolicy.startsMessage(prepared) || literalHead.containsMatchIn(prepared)) null else
+            SpokenCommandPatterns.interpret(prepared, ::parse)
+        if (spoken != null) {
+            onHeuristic()
+            return spoken
+        }
         val lastStep = splitChain(prepared).lastOrNull().orEmpty()
         if (CommunicationPolicy.startsMessage(lastStep) && !lastStep.contains(" saying ", true) &&
             !lastStep.contains('"') && !lastStep.contains('“') && unsupportedDelay.containsMatchIn(lastStep))
             return AgentCommand.Clarify("Specify a supported time, or put the exact message in quotes if the time words belong in it.")
-        CommunicationPolicy.parse(prepared)?.let { return it }
-        if (CommunicationPolicy.startsMessage(prepared)) return AgentCommand.Clarify("Specify the recipient and the exact message. For a full name, put ‘saying’ before the message.")
+        CommunicationPolicy.parse(prepared)?.let {
+            if (it is AgentCommand.Communicate && CommunicationPolicy.recipientKey(it.recipient) in setOf("him", "her", "them"))
+                return AgentCommand.Clarify("Which contact did you mean?", setOf("recipient"))
+            return it
+        }
+        if (CommunicationPolicy.startsMessage(prepared)) return AgentCommand.Clarify("Specify the recipient and the exact message. For a full name, put ‘saying’ before the message.", setOf("recipient or message"))
         val flags = setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         Regex("^in (.+?) (?:enter|type|write|input) (.+)$", flags).matchEntire(prepared)?.let {
             return AgentCommand.Type(it.groupValues[2], field = it.groupValues[1])
@@ -188,6 +228,9 @@ object AgentParser {
             return AgentCommand.Type(it.groupValues[2], it.groupValues[1].equals("replace", true))
         }
         val input = prepared.replace(Regex("[.!?]+$"), "").trim()
+        if (SessionMemory.appReference.matches(input)) return AgentCommand.Clarify("Which app did you mean?", setOf("app"))
+        if (SessionMemory.queryReference.matches(input)) return AgentCommand.Clarify("What should I search for?", setOf("query"))
+        if (SessionMemory.repeatRequest.matches(input)) return AgentCommand.Clarify("Which action should I repeat? Give the command again.", setOf("previous action"))
         val key = input.lowercase(java.util.Locale.ROOT).replace(Regex("\\s+"), " ")
         Regex("^(?:(?:start|continue) reading|read) from (?:the (?:word|phrase) )?(.+)$", RegexOption.IGNORE_CASE)
             .matchEntire(input)?.let { return AgentCommand.ReadFrom(it.groupValues[1]) }
@@ -226,9 +269,10 @@ object AgentParser {
         val pieces = splitChain(prepared)
         if (pieces.size > 40) return AgentCommand.Unknown("Use at most forty actions in one workflow.")
         if (pieces.size in 2..40) {
-            val commands = parseChainSteps(pieces)
+            val commands = parseChainSteps(pieces) { parseLocal(it, onHeuristic) }
             commands.filterIsInstance<AgentCommand.Clarify>().firstOrNull()?.let { return it }
             if (commands.none { it is AgentCommand.Unknown }) return AgentCommand.Compound(commands)
+            return AgentCommand.Clarify("One of the steps is unclear. Give each action separately or specify a supported sequence.")
         }
         Regex("^search (?:here|this app)(?: for)? (.+)$", RegexOption.IGNORE_CASE)
             .matchEntire(input)?.let { return AgentCommand.AppSearch(it.groupValues[1]) }
@@ -265,7 +309,10 @@ object AgentParser {
             val label = it.groupValues[1].replace(Regex("^the | (?:icon|button)$", RegexOption.IGNORE_CASE), "").trim()
             return AgentCommand.Select(label)
         }
-        SemanticIntentEngine.parseSemantic(raw)?.let { return it }
+        SemanticIntentEngine.parseSemantic(raw)?.let {
+            onHeuristic()
+            return it
+        }
         phoneAction(input)?.let { a -> return when (a.verb) {
             "open" -> AgentCommand.Open(a.target.replace(Regex(" for me$", RegexOption.IGNORE_CASE), ""))
             "close" -> AgentCommand.Close(a.target)

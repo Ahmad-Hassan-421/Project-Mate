@@ -7,8 +7,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.room.withTransaction
+import dev.mate.commands.ExecutionOutcome
 import dev.mate.commands.Reply
-import dev.mate.dag.DagGraphStatus
 import dev.mate.tools.JsonCodec
 import dev.mate.tools.RiskTier
 import dev.mate.trust.AutonomyPolicyEngine
@@ -115,8 +116,12 @@ internal class AutonomyManager(private val app: MateApp) {
             expiresAtMs = now + timeoutMs.coerceAtLeast(60_000L),
             originDeviceId = DeviceIdentity.id(app)
         )
-        val id = dao.insertApproval(req)
-        val saved = req.copy(id = id)
+        val saved = app.tasksStore.withTransaction {
+            val existing = if (graphId.isNotBlank() && nodeId.isNotBlank()) {
+                dao.findPendingNodeApproval(graphId, nodeId)
+            } else null
+            existing ?: req.copy(id = dao.insertApproval(req))
+        }
         postApprovalNotification(saved)
         return saved
     }
@@ -135,10 +140,15 @@ internal class AutonomyManager(private val app: MateApp) {
         if (req.status != "PENDING") return Reply("Approval already resolved (${req.status}).") to null
         val now = System.currentTimeMillis()
         if (req.expiresAtMs <= now) {
-            dao.resolveApprovalStatus(approvalId, "EXPIRED", now)
+            if (dao.resolveApprovalStatus(approvalId, "EXPIRED", now) != 1) {
+                return Reply("Approval was already resolved.", ExecutionOutcome.CANCELLED) to null
+            }
             cancelApprovalNotification(approvalId)
             recordAudit(req.toolId, "Expired approval: ${req.title}", req.riskTier, "EXPIRED", "Expired")
-            return Reply("Approval request expired.", false) to null
+            if (req.graphId.isNotBlank() && req.nodeId.isNotBlank()) {
+                app.orchestrator.resolveDagApproval(req.graphId, req.nodeId, approved = false, expired = true)
+            }
+            return Reply("Approval request expired.", ExecutionOutcome.EXPIRED) to null
         }
 
         val normalizedAction = action.uppercase()
@@ -147,12 +157,30 @@ internal class AutonomyManager(private val app: MateApp) {
             "ONCE" -> "APPROVED_ONCE"
             else -> "REJECTED"
         }
-        dao.resolveApprovalStatus(approvalId, newStatus, now)
-        cancelApprovalNotification(approvalId)
-
-        if (newStatus == "APPROVED_RULE" && req.riskTier != RiskTier.T3.name) {
-            grantTrustRule(req.toolId, req.scopeSuggestion, RiskTier.T2)
+        val claimed = app.tasksStore.withTransaction {
+            val chainId = dao.findGraph(req.graphId)?.scheduledChainId
+            if (chainId != null) {
+                val chain = dao.findChain(chainId)
+                val deadline = chain?.let(ScheduledPayload::deadline) ?: 0L
+                if (chain == null || chain.status == ExecutionOutcome.EXPIRED.label || deadline in 1L..now) {
+                    dao.expireChainApprovals(chainId, now)
+                    return@withTransaction false
+                }
+            }
+            val won = dao.resolveApprovalStatus(approvalId, newStatus, now) == 1
+            if (won && newStatus == "APPROVED_RULE") {
+                grantTrustRule(req.toolId, req.scopeSuggestion, RiskTier.T2)
+            }
+            won
         }
+        if (!claimed) {
+            if (dao.findApproval(approvalId)?.status == "EXPIRED") {
+                cancelApprovalNotification(approvalId)
+                return Reply("The scheduled mission expired or was removed.", ExecutionOutcome.EXPIRED) to null
+            }
+            return Reply("Approval was already resolved.", ExecutionOutcome.CANCELLED) to null
+        }
+        cancelApprovalNotification(approvalId)
 
         val approved = newStatus != "REJECTED"
         recordAudit(
@@ -173,7 +201,12 @@ internal class AutonomyManager(private val app: MateApp) {
                 }
             }
         }
-        return Reply(if (approved) "Approved: ${req.title}." else "Rejected: ${req.title}.", approved) to dagResult
+        val reply = when {
+            !approved -> Reply("Rejected: ${req.title}.", ExecutionOutcome.CANCELLED)
+            dagResult != null -> Reply(dagResult.summary, dagResult.status, dagResult.messageEvidence)
+            else -> Reply("Approved: ${req.title}.", ExecutionOutcome.DISPATCH_REQUESTED)
+        }
+        return reply to dagResult
     }
 
     private suspend fun resumeGraphAndNotify(
@@ -181,24 +214,38 @@ internal class AutonomyManager(private val app: MateApp) {
         approvalId: Long,
         approved: Boolean
     ): dev.mate.dag.DagExecutionResult? {
-        val res = app.orchestrator.resolveDagApproval(req.graphId, req.nodeId, approved)
-        if (res != null && res.status == DagGraphStatus.SUCCEEDED) {
-            ReminderScheduler.notifyUser(app, (80000 + approvalId).toInt(), "Mate completed task", res.summary)
-        }
+        val res = app.orchestrator.resolveDagApproval(req.graphId, req.nodeId, approved, approvalId = approvalId)
+        val label = res.status.label
+        ReminderScheduler.notifyUser(app, (80000 + approvalId).toInt(), "Mate · $label",
+            if (app.preferences.privacyMode) label else res.summary)
         return res
     }
 
     suspend fun expireTimedOutApprovals(nowMs: Long = System.currentTimeMillis()): Int {
         val expired = dao.expiredApprovals(nowMs)
+        var resolved = 0
         for (req in expired) {
-            dao.resolveApprovalStatus(req.id, "EXPIRED", nowMs)
+            if (dao.resolveApprovalStatus(req.id, "EXPIRED", nowMs) != 1) continue
+            resolved++
             cancelApprovalNotification(req.id)
             recordAudit(req.toolId, "Expired approval: ${req.title}", req.riskTier, "EXPIRED", "Expired")
             if (req.graphId.isNotBlank() && req.nodeId.isNotBlank()) {
-                app.orchestrator.resolveDagApproval(req.graphId, req.nodeId, approved = false)
+                app.orchestrator.resolveDagApproval(req.graphId, req.nodeId, approved = false, expired = true)
             }
         }
-        return expired.size
+        return resolved
+    }
+
+    suspend fun recoverResolvedGraphApprovals() {
+        for (request in dao.resolvedApprovalsToRecover()) {
+            app.orchestrator.resolveDagApproval(
+                graphId = request.graphId,
+                nodeId = request.nodeId,
+                approved = request.status in setOf("APPROVED_ONCE", "APPROVED_RULE"),
+                expired = request.status == "EXPIRED",
+                approvalId = request.id
+            )
+        }
     }
 
     suspend fun recordAudit(
@@ -263,9 +310,10 @@ internal class AutonomyManager(private val app: MateApp) {
                         displayName = name,
                         identifier = identifier,
                         normalizedKey = key,
-                        muteMessages = true,
-                        autoAnswer = true,
-                        createdAt = now
+                        muteMessages = payload["muteMessages"] as? Boolean ?: true,
+                        autoAnswer = payload["autoAnswer"] as? Boolean ?: true,
+                        createdAt = now,
+                        enabled = payload["enabled"] as? Boolean ?: true
                     )
                 )
                 Reply("Restored $name to Quiet Guard.")
@@ -339,7 +387,7 @@ internal class AutonomyManager(private val app: MateApp) {
         nm.notify(notifId, builder.build())
     }
 
-    private fun cancelApprovalNotification(approvalId: Long) {
+    internal fun cancelApprovalNotification(approvalId: Long) {
         app.getSystemService(NotificationManager::class.java)?.cancel(approvalNotificationId(approvalId))
     }
 

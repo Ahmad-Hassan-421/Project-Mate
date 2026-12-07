@@ -121,6 +121,7 @@ internal class EmbeddedMateVoice(private val context: Context) {
                 }
                 Log.i("MateVoice", "Embedded voice played $frames frames at $sampleRate Hz")
             } finally {
+                if (!isActive) runCatching { audio.pause(); audio.flush() }
                 audio.release()
             }
         }

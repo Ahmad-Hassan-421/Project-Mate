@@ -1,11 +1,20 @@
 package dev.mate.network
 
 import dev.mate.tools.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketTimeoutException
 
 class NetworkAndMcpTest {
+    private val publicAddress = InetAddress.getByAddress(byteArrayOf(93, 8, 1, 10))
+    private val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
 
     @Test
     fun offlineModeBlocksAllCallsAndLocalLanRejectsPublicHosts() = runBlocking {
@@ -19,7 +28,9 @@ class NetworkAndMcpTest {
             }
         }
 
-        val gate = NetworkPolicyGate({ currentCfg }, { audits += it })
+        val gate = NetworkPolicyGate({ currentCfg }, { audits += it }) { host ->
+            listOf(if (host == "192.168.1.50") InetAddress.getByName(host) else publicAddress)
+        }
         val client = SafeHttpClient(gate, fakeTransport)
 
         // 1. OFFLINE_ONLY blocks even localhost
@@ -70,7 +81,7 @@ class NetworkAndMcpTest {
                 return HttpResponseSpec(200, """{"ok":true}""")
             }
         }
-        val client = SafeHttpClient(NetworkPolicyGate({ cfg }, {}), transport)
+        val client = SafeHttpClient(NetworkPolicyGate({ cfg }, {}) { listOf(publicAddress) }, transport)
 
         // Privacy Mode unconditionally blocks even allowlisted hosts
         try {
@@ -177,7 +188,7 @@ class NetworkAndMcpTest {
         val authorized = gate.authorizeAndResolve(HttpRequestSpec("http://ok.local:11434/v1/models"))
         assertNotNull(authorized.resolvedLanAddress)
 
-        // 4. Real local HTTP socket works through SafeHttpClient + UrlConnectionHttpTransport
+        // 4. A verified local socket works through the production transport.
         java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
             val port = server.localPort
             val serverThread = Thread {
@@ -196,7 +207,9 @@ class NetworkAndMcpTest {
             serverThread.start()
 
             val liveGate = NetworkPolicyGate(
-                configProvider = { NetworkPolicyConfig(mode = NetworkMode.LOCAL_LAN_ONLY) }
+                configProvider = {
+                    NetworkPolicyConfig(mode = NetworkMode.LOCAL_LAN_ONLY, privatePortsByHost = mapOf("127.0.0.1" to setOf(port)))
+                }
             )
             val provider = RemoteLlmProvider(
                 endpointUrlProvider = { "http://127.0.0.1:$port/v1" },
@@ -211,6 +224,203 @@ class NetworkAndMcpTest {
             assertEquals("LAN LLM Active", health.statusLabel)
             assertEquals(1, health.modelCount)
             serverThread.join(2000)
+        }
+    }
+
+    @Test
+    fun exactOriginRejectsUnexpectedSchemePortAndPrivateDnsBeforeTransport() = runBlocking {
+        var address = publicAddress
+        var sent = 0
+        var lookups = 0
+        val audit = mutableListOf<NetworkAuditRecord>()
+        val gate = NetworkPolicyGate(
+            { NetworkPolicyConfig(NetworkMode.ALLOWLISTED_CONNECTORS, allowlistedHosts = setOf("api.mate.test")) },
+            { audit += it },
+            { lookups++; listOf(address) }
+        )
+        val client = SafeHttpClient(gate, HttpTransport { _, _ -> sent++; HttpResponseSpec(200, "ok") })
+        val request = HttpRequestSpec("https://api.mate.test/example", requiredHttpsHost = "api.mate.test")
+        val rejected = listOf(
+            "http://api.mate.test/example",
+            "https://api.mate.test:444/example",
+            "https://other.mate.test/example",
+            "https://fixture-credential@api.mate.test/example",
+            "https://api.mate.test/example?api_key=fixture-credential"
+        )
+        for (url in rejected) {
+            assertTrue(runCatching { client.execute(request.copy(url = url)) }.exceptionOrNull() is NetworkBlockedException)
+        }
+        assertEquals(0, lookups)
+        assertFalse(audit.any { "fixture-credential" in it.toString() })
+        address = loopback
+        assertTrue(runCatching { client.execute(request) }.exceptionOrNull() is NetworkBlockedException)
+        assertEquals(0, sent)
+        address = publicAddress
+        assertEquals(200, client.execute(request).statusCode)
+        assertEquals("https://api.mate.test", audit.last().url)
+        assertEquals(1, sent)
+    }
+
+    @Test
+    fun hostnameIsBoundToTheValidatedLanAddressAndRedirectsAreRejected() = runBlocking {
+        val response = "HTTP/1.1 302 Found\r\nLocation: https://other.mate.test/\r\nContent-Length: 0\r\n\r\n"
+        withLanResponse(response) { client, url ->
+            val failure = runCatching { client.execute(HttpRequestSpec(url)) }.exceptionOrNull()
+            assertTrue(failure is NetworkBlockedException)
+            assertTrue(failure!!.message.orEmpty().contains("redirects"))
+        }
+    }
+
+    @Test
+    fun oversizedResponsesAndCleartextCredentialsAreRejected() = runBlocking {
+        val response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n0\r\n\r\n"
+        withLanResponse(response) { client, url ->
+            val failure = runCatching { client.execute(HttpRequestSpec(url, maxResponseBytes = 4)) }.exceptionOrNull()
+            assertTrue(failure is NetworkBlockedException)
+        }
+        val gate = NetworkPolicyGate(
+            { NetworkPolicyConfig(NetworkMode.LOCAL_LAN_ONLY) },
+            dnsResolver = { error("Credential check must precede DNS") }
+        )
+        val result = runCatching {
+            gate.authorizeAndResolve(HttpRequestSpec("http://127.0.0.1:8080", headers = mapOf("Authorization" to "Bearer fixture")))
+        }.exceptionOrNull()
+        assertTrue(result is NetworkBlockedException && result.message.orEmpty().contains("HTTPS"))
+    }
+
+    @Test
+    fun privacyChangeCancelsAnActiveConnectorAndBlocksTheNextRequest() = runBlocking {
+        var cfg = NetworkPolicyConfig(NetworkMode.LOCAL_LAN_ONLY)
+        val entered = CompletableDeferred<Unit>()
+        val gate = NetworkPolicyGate({ cfg })
+        val client = SafeHttpClient(gate, HttpTransport { _, _ -> entered.complete(Unit); awaitCancellation() })
+        val request = HttpRequestSpec("http://localhost:8080")
+        val active = async { runCatching { client.execute(request) } }
+        entered.await()
+        cfg = cfg.copy(privacyMode = true)
+        client.cancelActiveRequests()
+        assertTrue(active.await().exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        assertTrue(runCatching { client.execute(request) }.exceptionOrNull() is NetworkBlockedByPrivacyException)
+    }
+
+    @Test
+    fun cancellingAnActiveRequestClosesTheProductionSocket() = runBlocking {
+        ServerSocket(0, 1, loopback).use { server ->
+            server.soTimeout = 3000
+            val arrived = CompletableDeferred<Unit>()
+            val disconnected = CompletableDeferred<Int>()
+            val worker = Thread {
+                try {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 3000
+                        val reader = socket.getInputStream().bufferedReader()
+                        while (!reader.readLine().isNullOrEmpty()) Unit
+                        arrived.complete(Unit)
+                        disconnected.complete(reader.read())
+                    }
+                } catch (failure: Exception) {
+                    arrived.completeExceptionally(failure)
+                    disconnected.completeExceptionally(failure)
+                }
+            }
+            worker.start()
+            val port = server.localPort
+            val client = SafeHttpClient(NetworkPolicyGate({
+                NetworkPolicyConfig(NetworkMode.LOCAL_LAN_ONLY, privatePortsByHost = mapOf("127.0.0.1" to setOf(port)))
+            }))
+            val result = async { runCatching { client.execute(HttpRequestSpec("http://127.0.0.1:$port")) } }
+            withTimeout(3000) { arrived.await() }
+            client.cancelActiveRequests()
+            assertTrue(result.await().exceptionOrNull() is kotlinx.coroutines.CancellationException)
+            assertEquals(-1, withTimeout(3000) { disconnected.await() })
+            worker.join(3000)
+        }
+    }
+
+    @Test
+    fun onlyReadsCanRetryAndAttemptsConsumeTheRequestLimit() = runBlocking {
+        var calls = 0
+        val gate = NetworkPolicyGate({ NetworkPolicyConfig(NetworkMode.LOCAL_LAN_ONLY) })
+        val client = SafeHttpClient(gate, HttpTransport { _, _ ->
+            calls++
+            if (calls != 3) throw SocketTimeoutException("Fixture")
+            HttpResponseSpec(200, "ok")
+        }, requestsPerMinute = 3)
+        val request = HttpRequestSpec("http://localhost:8080", readRetries = 1)
+        assertTrue(runCatching { client.execute(request.copy(method = "POST")) }.exceptionOrNull() is SocketTimeoutException)
+        assertEquals(1, calls)
+        assertEquals(200, client.execute(request).statusCode)
+        assertEquals(3, calls)
+        assertTrue(runCatching { client.execute(request) }.exceptionOrNull() is NetworkBlockedException)
+        assertEquals(3, calls)
+    }
+
+    @Test
+    fun aPolicyChangeImmediatelyBeforeWriteBlocksTheRequestBody() = runBlocking {
+        var policy = NetworkPolicyConfig(NetworkMode.LOCAL_LAN_ONLY)
+        var writes = 0
+        val client = SafeHttpClient(NetworkPolicyGate({ policy }), object : ResolvedHttpTransport {
+            override suspend fun sendResolved(
+                request: HttpRequestSpec, authorized: AuthorizedRequest, checkPolicy: () -> Unit
+            ): HttpResponseSpec {
+                policy = policy.copy(privacyMode = true)
+                checkPolicy()
+                writes++
+                return HttpResponseSpec(200, "unexpected")
+            }
+        })
+        val request = HttpRequestSpec("http://localhost:8080", method = "POST", body = "Fixture")
+        assertTrue(runCatching { client.execute(request) }.exceptionOrNull() is NetworkBlockedByPrivacyException)
+        assertEquals(0, writes)
+    }
+
+    @Test
+    fun requestBudgetAndEchoedCredentialsAreHandledWithoutExposingTheSecret() = runBlocking {
+        var calls = 0
+        val gate = NetworkPolicyGate(
+            { NetworkPolicyConfig(NetworkMode.ALLOWLISTED_CONNECTORS, allowlistedHosts = setOf("api.mate.test")) },
+            dnsResolver = { listOf(publicAddress) }
+        )
+        val client = SafeHttpClient(gate, HttpTransport { _, _ ->
+            calls++
+            HttpResponseSpec(200, "Fixture echo: secret-fixture-value")
+        })
+        val request = HttpRequestSpec(
+            "https://api.mate.test", method = "POST", body = "abc", maxRequestBytes = 2,
+            headers = mapOf("x-goog-api-key" to "secret-fixture-value")
+        )
+        assertTrue(runCatching { client.execute(request) }.exceptionOrNull() is NetworkBlockedException)
+        assertEquals(0, calls)
+        assertEquals("", client.execute(request.copy(maxRequestBytes = 3)).body)
+        assertEquals(1, calls)
+    }
+
+    private suspend fun withLanResponse(response: String, use: suspend (SafeHttpClient, String) -> Unit) {
+        ServerSocket(0, 1, loopback).use { server ->
+            server.soTimeout = 3000
+            val requestHost = CompletableDeferred<String?>()
+            val worker = Thread {
+                try {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 3000
+                        val reader = socket.getInputStream().bufferedReader()
+                        val lines = generateSequence { reader.readLine()?.takeIf(String::isNotEmpty) }.toList()
+                        requestHost.complete(lines.firstOrNull { it.startsWith("Host:") })
+                        socket.getOutputStream().write(response.toByteArray(Charsets.US_ASCII))
+                    }
+                } catch (failure: Exception) {
+                    requestHost.completeExceptionally(failure)
+                }
+            }
+            worker.start()
+            val host = "fixture.local"
+            val port = server.localPort
+            val gate = NetworkPolicyGate({ NetworkPolicyConfig(
+                NetworkMode.LOCAL_LAN_ONLY, privatePortsByHost = mapOf(host to setOf(port))
+            ) }, dnsResolver = { listOf(loopback) })
+            use(SafeHttpClient(gate), "http://$host:$port/fixture")
+            assertEquals("Host: $host:$port", requestHost.await())
+            worker.join(3000)
         }
     }
 }

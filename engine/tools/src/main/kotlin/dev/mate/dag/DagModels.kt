@@ -1,5 +1,8 @@
 package dev.mate.dag
 
+import dev.mate.commands.ExecutionOutcome
+import dev.mate.tools.ToolResult
+
 enum class DagNodeType {
     TOOL_CALL,
     CONDITION_BRANCH,
@@ -9,25 +12,8 @@ enum class DagNodeType {
     USER_NOTIFY
 }
 
-enum class DagNodeStatus {
-    PENDING,
-    RUNNING,
-    PAUSED_UNLOCK,
-    AWAITING_APPROVAL,
-    SUCCEEDED,
-    FAILED,
-    SKIPPED
-}
-
-enum class DagGraphStatus {
-    PENDING,
-    RUNNING,
-    PAUSED_UNLOCK,
-    AWAITING_APPROVAL,
-    SUCCEEDED,
-    FAILED,
-    CANCELLED
-}
+typealias DagNodeStatus = ExecutionOutcome
+typealias DagGraphStatus = ExecutionOutcome
 
 data class DagNodeSpec(
     val id: String,
@@ -61,6 +47,7 @@ interface DagStoreAdapter {
     suspend fun loadGraph(graphId: String): DagGraphSpec?
     suspend fun updateNode(graphId: String, node: DagNodeSpec)
     suspend fun updateGraphStatus(graphId: String, status: DagGraphStatus, summary: String)
+    suspend fun recoverDispatch(graphId: String, nodeId: String): ToolResult? = null
 }
 
 class InMemoryDagStoreAdapter : DagStoreAdapter {

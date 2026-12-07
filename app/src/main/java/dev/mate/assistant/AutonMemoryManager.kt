@@ -1,9 +1,12 @@
 package dev.mate.assistant
 
+import android.content.ComponentCallbacks2
 import dev.mate.commands.*
 import dev.mate.tools.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
@@ -17,11 +20,20 @@ internal class AutonMemoryManager(private val app: MateApp) {
     val toolRegistry = ToolRegistry()
     val slmProvider = OnDeviceSlmProvider(app)
     val llmEngine by lazy {
-        LocalLlmEngine(
-            primaryProvider = ChainedLlmProvider(listOf(app.network.remoteLlmProvider, slmProvider))
-        )
+        LocalLlmEngine(primaryProvider = slmProvider)
     }
     val reasonerV2 by lazy { AutonReasonerV2(toolRegistry, llmEngine) }
+    private val geminiRouter by lazy {
+        CommandUnderstandingRouter(
+            client = app.network.geminiClient,
+            enabled = app.network::geminiPermitted,
+            fallbackEnabled = { app.preferences.geminiFallbackEnabled },
+            registeredToolIds = { toolRegistry.all().mapTo(hashSetOf()) { it.id } },
+            appPermitted = { !AppAccessPolicy.blocksName(it) && !AppAccessPolicy.blocksPackage(it.lowercase(java.util.Locale.ROOT)) },
+            primaryModel = { app.preferences.geminiModel },
+            reasoningMode = { app.preferences.geminiReasoning }
+        )
+    }
 
     val executionState: StateFlow<AutonExecutionState> get() = reasonerV2.executionState
     val lastThought = MutableStateFlow<AutonThought?>(null)
@@ -34,7 +46,7 @@ internal class AutonMemoryManager(private val app: MateApp) {
     }
 
     fun onTrimMemory(level: Int) {
-        if (slmProvider.onTrimMemory(level)) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             llmEngine.evictOnMemoryPressure()
         }
     }
@@ -45,7 +57,9 @@ internal class AutonMemoryManager(private val app: MateApp) {
     suspend fun plan(raw: String, currentPkg: String, memory: SessionMemory): AutonV2Plan {
         stateLabel.value = "Thinking…"
         val prefs = app.preferences
-        val lessons = if (prefs.privacyMode) emptyList() else dao.recentLessons().map {
+        val lessons = if (prefs.privacyMode) emptyList() else dao.recentLessons().filter {
+            it.kind != AutonReasoner.KIND_GEMINI_PHRASE || prefs.geminiLearningEnabled
+        }.map {
             AutonLesson(
                 id = it.id,
                 kind = it.kind,
@@ -58,11 +72,11 @@ internal class AutonMemoryManager(private val app: MateApp) {
                 updatedAt = it.updatedAt
             )
         }
-        val workingInput = if (prefs.privacyMode) raw else app.memoryEngine.workingContext.resolveCoreference(raw)
+        val workingInput = if (prefs.privacyMode) raw else app.memoryEngine.workingContext.resolveTopicReference(raw)
         val plan = reasonerV2.plan(
             raw = workingInput,
             currentPkg = currentPkg,
-            memory = memory,
+            memory = if (prefs.privacyMode) SessionMemory() else memory,
             lessons = lessons,
             fuzzy = prefs.fuzzyEnabled,
             threshold = prefs.matchThreshold.toDouble(),
@@ -72,11 +86,54 @@ internal class AutonMemoryManager(private val app: MateApp) {
         return plan
     }
 
+    suspend fun assistWithGemini(original: String, local: AutonV2Plan, onSending: suspend () -> Unit): GeminiRoute = withContext(Dispatchers.IO) {
+        geminiRouter.route(original, local.interpretation, onSending).also { if (!app.preferences.privacyMode) app.geminiBrain.usage.route(it) }
+    }
+
+    fun reviewedGeminiPlan(review: GeminiRoute.Review): AutonV2Plan {
+        val command = review.command
+        val (tool, capability) = reasonerV2.mapCommandToTarget(command)
+        val thought = AutonThought(model = review.model.id, intentSummary = command.javaClass.simpleName,
+            planSteps = emptyList(), strategy = "USER_REVIEWED", provider = InterpretationProvider.GEMINI)
+        lastThought.value = thought
+        return AutonV2Plan(command, "Gemini-assisted command", thought, 1, tool, capability,
+            reasonerV2.interpretCommand(command, InterpretationProvider.GEMINI))
+    }
+
+    suspend fun learnReviewedGemini(review: GeminiRoute.Review) {
+        if (app.preferences.privacyMode || !app.preferences.geminiLearningEnabled) return
+        val (pattern, resolution) = review.learning ?: return
+        val now = System.currentTimeMillis()
+        val existing = dao.findLesson(AutonReasoner.KIND_GEMINI_PHRASE, pattern, "")
+        if (existing == null) {
+            dao.insertLesson(AutonLessonEntity(kind = AutonReasoner.KIND_GEMINI_PHRASE, patternKey = pattern,
+                contextPkg = "", resolution = resolution, failureReason = "", failCount = 0, successCount = 1, updatedAt = now))
+        } else {
+            dao.updateLesson(existing.copy(resolution = resolution, successCount = existing.successCount + 1, updatedAt = now))
+        }
+    }
+
     suspend fun executePlan(
         plan: AutonV2Plan,
         ctx: ToolExecutionContext,
         memory: SessionMemory
     ): AutonV2Outcome {
+        val cloud = plan.command as? AgentCommand.CloudQuery
+        if (cloud != null && ctx.allowNetwork && !ctx.privacyMode) {
+            val connector = app.network.remoteLlmProvider
+            val result = connector.generate(LlmCompletionRequest(listOf(
+                LlmMessage("system", "Answer the user's question. You have no access to their device or apps."),
+                LlmMessage("user", cloud.prompt)
+            )))
+            val answer = result.getOrNull()
+            val outcome = if (answer != null) ExecutionOutcome.SUCCEEDED else ExecutionOutcome.FAILED
+            return AutonV2Outcome(
+                output = answer?.let { "LAN answer: $it" } ?: "The LAN connector could not answer. Check its connection settings.",
+                outcome = outcome,
+                tierUsed = 2,
+                modelUsed = connector.displayName
+            )
+        }
         return reasonerV2.executePlan(plan, ctx) {
             val battery = runCatching { CommandRunner(app).readBattery() }.getOrNull()
             val (semanticMemories, openCommitments) = app.memoryEngine.buildPromptContext(plan.resolvedInput)
@@ -166,9 +223,10 @@ internal class AutonMemoryManager(private val app: MateApp) {
             // Reward any matching PHRASE_FIX or clear STRATEGY_AVOID on verified success
             val rawKey = AutonReasoner.normalizePattern(rawInput)
             if (rawKey != AutonReasoner.normalizePattern(effectiveInput)) {
-                dao.findLesson(AutonReasoner.KIND_PHRASE_FIX, rawKey, "")?.let { lesson ->
-                    dao.updateLesson(lesson.copy(successCount = lesson.successCount + 1, updatedAt = now))
-                }
+                val ordinaryLesson = dao.findLesson(AutonReasoner.KIND_PHRASE_FIX, rawKey, "")
+                val lesson = ordinaryLesson ?: dao.findLesson(AutonReasoner.KIND_GEMINI_PHRASE, rawKey, "")
+                    ?.takeIf { app.preferences.geminiLearningEnabled }
+                if (lesson != null) dao.updateLesson(lesson.copy(successCount = lesson.successCount + 1, updatedAt = now))
             }
             val iKey = AutonReasoner.intentKey(command)
             dao.findLesson(AutonReasoner.KIND_STRATEGY_AVOID, iKey, contextPkg)?.let { avoid ->

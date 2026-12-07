@@ -147,11 +147,14 @@ internal class NumberedActionOverlay(private val service: MateControls, private 
         private val textPaint=Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.WHITE; textSize=dp(14).toFloat(); typeface=Typeface.DEFAULT_BOLD; textAlign=Paint.Align.CENTER }
         private val ellipsizePaint=android.text.TextPaint(textPaint)
         private val outline=Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.rgb(113,219,237); style=Paint.Style.STROKE; strokeWidth=dp(1).toFloat() }
+        private val location = IntArray(2)
+        private val safe = RectF()
+        private val bounds = RectF()
         init { importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO; setWillNotDraw(false) }
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val location=IntArray(2); getLocationOnScreen(location)
-            val safe = RectF(0f, 0f, width.toFloat(), height.toFloat())
+            getLocationOnScreen(location)
+            safe.set(0f, 0f, width.toFloat(), height.toFloat())
             if (android.os.Build.VERSION.SDK_INT >= 30) rootWindowInsets?.let { inset ->
                 val edges = inset.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
                 safe.set(edges.left.toFloat(), edges.top.toFloat(), (width - edges.right).toFloat(), (height - edges.bottom).toFloat())
@@ -166,15 +169,16 @@ internal class NumberedActionOverlay(private val service: MateControls, private 
                     android.text.TextUtils.TruncateAt.END).toString()
                 val w = (textPaint.measureText(text) + dp(12)).coerceAtLeast(dp(22).toFloat())
                 val h = dp(if (labels) 24 else 21).toFloat()
-                val bounds = RectF(e.bounds).apply { offset(-location[0].toFloat(), -location[1].toFloat()) }
+                bounds.set(e.bounds)
+                bounds.offset(-location[0].toFloat(), -location[1].toFloat())
                 val box = resolver.place(bounds, w, h)
                 if (box == null) omitted++ else drawBadge(canvas, box, text)
             }
             if (labels && omitted > 0) {
                 val text = "$omitted more · Screen Explorer"
                 val width = textPaint.measureText(text) + dp(12)
-                val anchor = RectF(safe.left, safe.bottom - dp(40), safe.left + width, safe.bottom - dp(18))
-                resolver.place(anchor, width, dp(22).toFloat())?.let { drawBadge(canvas, it, text) }
+                bounds.set(safe.left, safe.bottom - dp(40), safe.left + width, safe.bottom - dp(18))
+                resolver.place(bounds, width, dp(22).toFloat())?.let { drawBadge(canvas, it, text) }
             }
         }
 

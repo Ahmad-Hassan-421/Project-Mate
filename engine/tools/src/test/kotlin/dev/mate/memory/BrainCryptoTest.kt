@@ -33,7 +33,7 @@ class BrainCryptoTest {
             // Expected
         }
 
-        // Weak passphrase (<6 chars) must be rejected
+        // A short passphrase cannot encrypt a new backup.
         try {
             BrainCrypto.encrypt(sampleJson, "123")
             fail("Expected IllegalArgumentException for weak passphrase")

@@ -1,7 +1,7 @@
 package dev.mate.assistant
 
-import android.app.ActivityOptions
 import android.app.Notification
+import android.app.Person
 import android.app.RemoteInput
 import android.content.Intent
 import android.os.Build
@@ -11,7 +11,9 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import dev.mate.commands.AgentCommand
 import dev.mate.commands.CommunicationPolicy
+import dev.mate.commands.ExecutionOutcome
 import dev.mate.commands.Reply
+import dev.mate.tools.ToolExecutionContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +36,24 @@ class MateNotificationListener : NotificationListenerService() {
         @Volatile var active: MateNotificationListener? = null
             private set
         internal val recent = MutableStateFlow<List<NotificationSummary>>(emptyList())
+        internal val incomingCallLabels = setOf("incoming call", "incoming voice call", "incoming video call")
+
+        internal fun isGroupNotification(notification: Notification): Boolean {
+            if (notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return true
+            val extras = notification.extras ?: return false
+            return if (Build.VERSION.SDK_INT >= 28) extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION)
+            else !extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE).isNullOrBlank()
+        }
+
+        @Suppress("DEPRECATION")
+        internal fun exactNotificationNumber(notification: Notification): String? {
+            val extras = notification.extras ?: return null
+            val uris = if (Build.VERSION.SDK_INT >= 28) {
+                extras.getParcelableArrayList<Person>(Notification.EXTRA_PEOPLE_LIST).orEmpty().mapNotNull { it.uri }
+            } else extras.getStringArray(Notification.EXTRA_PEOPLE).orEmpty().toList()
+            return uris.mapNotNull { android.net.Uri.parse(it).takeIf { uri -> uri.scheme == "tel" }?.schemeSpecificPart }
+                .distinct().singleOrNull()
+        }
 
         fun clear() { recent.value = emptyList() }
 
@@ -59,6 +79,7 @@ class MateNotificationListener : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        pendingWhatsAppCall = null
         if (active === this) active = null
         clear()
     }
@@ -76,106 +97,86 @@ class MateNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (sbn?.key == pendingWhatsAppCall?.notificationKey) pendingWhatsAppCall = null
         refreshSnapshot()
     }
 
-    internal fun applyTemporarySilence(enable: Boolean, restoreFilter: Int?) {
-        if (enable) {
-            runCatching { requestInterruptionFilter(INTERRUPTION_FILTER_NONE) }
-            runCatching { requestListenerHints(HINT_HOST_DISABLE_CALL_EFFECTS or HINT_HOST_DISABLE_NOTIFICATION_EFFECTS) }
-        } else {
-            runCatching { requestListenerHints(0) }
-            restoreFilter?.let { prev -> runCatching { requestInterruptionFilter(prev) } }
+    internal data class WhatsAppCallReview(
+        val packageName: String,
+        val notificationKey: String,
+        val label: String,
+        val person: BannedPersonEntity,
+        val expiresAt: Long
+    )
+
+    private var pendingWhatsAppCall: WhatsAppCallReview? = null
+
+    internal fun whatsappCallForScreen(pkg: String, visibleLabels: List<String>): WhatsAppCallReview? {
+        val request = pendingWhatsAppCall ?: return null
+        if (SystemClock.elapsedRealtime() >= request.expiresAt) {
+            pendingWhatsAppCall = null
+            return null
         }
+        val labelKey = CommunicationPolicy.recipientKey(request.label)
+        return request.takeIf {
+            it.packageName == pkg && labelKey.isNotBlank() &&
+                visibleLabels.count { label -> CommunicationPolicy.recipientKey(label) == labelKey } == 1
+        }
+    }
+
+    internal fun claimWhatsAppScreenCall(review: WhatsAppCallReview): Boolean {
+        if (pendingWhatsAppCall != review) return false
+        pendingWhatsAppCall = null
+        return BannedCallResponder.shouldHandleCallEvent("wa:${review.person.id}")
     }
 
     private suspend fun inspectForBanned(sbn: StatusBarNotification) {
         val app = applicationContext as? MateApp ?: return
-        if (sbn.packageName == packageName) return
-        val extras = sbn.notification.extras ?: return
+        if (sbn.packageName == packageName || AppAccessPolicy.blocksPackage(sbn.packageName)) return
+        val notification = sbn.notification
+        val extras = notification.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val manager = BannedPeopleManager(app)
+        val isGroup = isGroupNotification(notification)
 
-        if (sbn.packageName == "com.whatsapp" || sbn.packageName == "com.whatsapp.w4b") {
-            val banned = manager.findBannedWhatsApp(title)
-                ?: manager.findBannedWhatsApp(text.substringBefore(":"))
-                ?: return
-            val isMissedCall = text.contains("missed", true) &&
-                (text.contains("voice call", true) || text.contains("video call", true) || text.contains("call", true))
-            if (isMissedCall) {
-                BannedCallResponder.suppressVibrationTemporarily(app)
-                runCatching { cancelNotification(sbn.key) }
-                BannedCallResponder.tryReplyViaWhatsAppNotification(this, banned, BannedPeopleManager.WHATSAPP_MUTED_PHRASE)
+        if (sbn.packageName in setOf("com.whatsapp", "com.whatsapp.w4b") && !isGroup) {
+            val banned = manager.findBannedWhatsApp(title, exactNotificationNumber(notification))
+            if (banned != null) {
+                val actions = notification.actions.orEmpty()
+                val incoming = notification.category == Notification.CATEGORY_CALL &&
+                    (actions.any { it.title?.toString()?.trim()?.equals("Answer", true) == true ||
+                        it.title?.toString()?.trim()?.equals("Accept", true) == true } ||
+                        text.lowercase(java.util.Locale.ROOT) in incomingCallLabels)
+                if (incoming) {
+                    if (app.preferences.quietGuardEnabled(QuietGuardControl.WHATSAPP) && banned.autoAnswer) {
+                        handleWhatsAppCall(app, sbn, banned, title)
+                    }
+                    return
+                }
+                if (banned.muteMessages && app.preferences.quietGuardEnabled(QuietGuardControl.NOTIFICATIONS) &&
+                    notification.category in setOf(Notification.CATEGORY_MESSAGE, Notification.CATEGORY_MISSED_CALL)) {
+                    val requested = runCatching { cancelNotification(sbn.key) }.isSuccess
+                    logRecordOnce(app, "WhatsApp", banned,
+                        if (requested) "Matched notification. Dismissal requested." else "Matched notification. Dismissal unavailable.")
+                    return
+                }
+            }
+        }
+
+        val smsPackage = android.provider.Telephony.Sms.getDefaultSmsPackage(app)
+        if (sbn.packageName == smsPackage && notification.category == Notification.CATEGORY_MESSAGE && !isGroup &&
+            app.preferences.quietGuardEnabled(QuietGuardControl.NOTIFICATIONS)) {
+            val banned = manager.findBannedPhone(exactNotificationNumber(notification) ?: title)
+            if (banned?.muteMessages == true) {
+                val requested = runCatching { cancelNotification(sbn.key) }.isSuccess
+                logRecordOnce(app, "Phone", banned,
+                    if (requested) "Matched SMS notification. Dismissal requested." else "Matched SMS notification. Dismissal unavailable.")
                 return
             }
-            val isCall = sbn.notification.category == Notification.CATEGORY_CALL ||
-                text.contains("incoming", true) ||
-                text.contains("voice call", true) ||
-                text.contains("video call", true) ||
-                sbn.notification.actions.orEmpty().any {
-                    val label = it.title?.toString().orEmpty()
-                    label.contains("Answer", true) || label.contains("Accept", true)
-                }
-            if (isCall) {
-                BannedCallResponder.suppressVibrationTemporarily(app)
-                val declineAction = sbn.notification.actions.orEmpty().firstOrNull {
-                    val label = it.title?.toString().orEmpty()
-                    label.contains("Decline", true) ||
-                        label.contains("Reject", true) ||
-                        label.contains("Dismiss", true) ||
-                        label.contains("Ignore", true)
-                }
-                val declined = if (banned.autoAnswer && declineAction != null) {
-                    runCatching {
-                        if (Build.VERSION.SDK_INT >= 34) {
-                            val opts = ActivityOptions.makeBasic()
-                                .setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
-                                .toBundle()
-                            declineAction.actionIntent.send(this, 0, null, null, null, null, opts)
-                        } else {
-                            declineAction.actionIntent.send()
-                        }
-                        true
-                    }.getOrDefault(false)
-                } else {
-                    false
-                }
-                runCatching { cancelNotification(sbn.key) }
-                if (!BannedCallResponder.shouldHandleCallEvent("wa:${banned.id}")) return
-                var replied = BannedCallResponder.tryReplyViaWhatsAppNotification(this, banned, BannedPeopleManager.WHATSAPP_MUTED_PHRASE)
-                if (!replied && declined) {
-                    kotlinx.coroutines.delay(900)
-                    replied = BannedCallResponder.tryReplyViaWhatsAppNotification(this, banned, BannedPeopleManager.WHATSAPP_MUTED_PHRASE)
-                }
-                val summary = when {
-                    declined && replied -> "Declined WhatsApp call silently · Replied “Your call was muted, try again later”"
-                    declined -> "Declined WhatsApp call silently in background (WhatsApp exposed no background reply box)"
-                    else -> "Muted incoming WhatsApp call"
-                }
-                logRecordOnce(app, "WhatsApp", banned, summary)
-            } else if (banned.muteMessages) {
-                BannedCallResponder.suppressVibrationTemporarily(app, 1800L)
-                runCatching { cancelNotification(sbn.key) }
-                logRecordOnce(app, "WhatsApp", banned, "Muted WhatsApp message notification")
-            }
-            return
         }
 
-        // Mute SMS/message notifications from banned Phone numbers
-        val bannedPhone = manager.findBannedPhone(title)
-            ?: app.tasksStore.tasks().allBannedPeople().firstOrNull {
-                it.kind == "PHONE" && it.muteMessages &&
-                    CommunicationPolicy.recipientKey(it.displayName) == CommunicationPolicy.recipientKey(title)
-            }
-        if (bannedPhone != null && bannedPhone.muteMessages) {
-            runCatching { cancelNotification(sbn.key) }
-            logRecordOnce(app, "Phone", bannedPhone, "Muted message notification")
-            return
-        }
-        if (!sbn.isOngoing && !AppAccessPolicy.blocksPackage(sbn.packageName) &&
-            !app.preferences.privacyMode && (title.isNotBlank() || text.isNotBlank())
-        ) {
+        if (!sbn.isOngoing && !app.preferences.privacyMode && (title.isNotBlank() || text.isNotBlank())) {
             val now = SystemClock.elapsedRealtime()
             val sig = "${sbn.packageName}|$title|${text.take(80)}"
             if (sig != lastNotifTriggerKey || now - lastNotifTriggerAt >= 15_000L) {
@@ -186,20 +187,37 @@ class MateNotificationListener : NotificationListenerService() {
         }
     }
 
+    private suspend fun handleWhatsAppCall(app: MateApp, sbn: StatusBarNotification, person: BannedPersonEntity, label: String) {
+        if (!app.preferences.quietGuardEnabled(QuietGuardControl.WHATSAPP)) return
+        val live = activeNotifications.orEmpty().singleOrNull { it.key == sbn.key && it.postTime == sbn.postTime } ?: return
+        val decline = live.notification.actions.orEmpty().singleOrNull {
+            it.title?.toString()?.trim()?.lowercase(java.util.Locale.ROOT) in setOf("decline", "reject")
+        }
+        val eventKey = "wa:${person.id}"
+        if (decline != null && !BannedCallResponder.shouldHandleCallEvent(eventKey)) return
+        val requested = decline != null && runCatching { decline.actionIntent.send() }.isSuccess
+        if (!requested) {
+            if (decline != null) BannedCallResponder.releaseCallEvent(eventKey)
+            pendingWhatsAppCall = WhatsAppCallReview(sbn.packageName, sbn.key, label, person, SystemClock.elapsedRealtime() + 8000)
+            logRecordOnce(app, "WhatsApp", person, "Incoming caller matched. Notification decline unavailable.")
+            MateControls.active?.checkBannedWhatsAppCallOverlay(sbn.packageName)
+            return
+        }
+        pendingWhatsAppCall = null
+        val audio = BannedCallResponder.suppressVibrationTemporarily(app)
+        val notice = BannedCallResponder.tryReplyViaWhatsAppNotification(this, person)
+        val status = "Incoming caller matched. Decline requested. Outcome unverified."
+        logRecordOnce(app, "WhatsApp", person, listOfNotNull(status, audio,
+            "WhatsApp notice requested.".takeIf { notice }).joinToString(" "))
+    }
+
     private suspend fun logRecordOnce(app: MateApp, source: String, person: BannedPersonEntity, action: String) {
         val now = SystemClock.elapsedRealtime()
         val dedupe = "$source:${person.id}:$action"
         if (dedupe == lastMutedKey && now - lastMutedLogAt < 4000L) return
         lastMutedKey = dedupe
         lastMutedLogAt = now
-        app.tasksStore.tasks().insertBannedCallRecord(
-            BannedCallRecordEntity(
-                source = source,
-                personLabel = person.displayName,
-                identifier = person.identifier,
-                actionTaken = action
-            )
-        )
+        BannedCallResponder.record(app, source, person, action)
     }
 
     private fun refreshSnapshot() {
@@ -225,7 +243,7 @@ class MateNotificationListener : NotificationListenerService() {
         recent.value = list
     }
 
-    internal suspend fun handle(command: AgentCommand.Notifications): Reply {
+    internal suspend fun handle(command: AgentCommand.Notifications, execution: ToolExecutionContext): Reply {
         val app = applicationContext as MateApp
         if (app.preferences.privacyMode) return Reply("Notification reading is disabled in Privacy Mode.", false)
         refreshSnapshot()
@@ -234,8 +252,9 @@ class MateNotificationListener : NotificationListenerService() {
             if (items.isEmpty()) return Reply("You have no recent notifications.")
             return Reply(items.take(5).joinToString(". ") { "${it.sender}: ${it.text}" } + ".")
         }
+        app.dispatches.priorResult(execution)?.let { return it }
         val target = command.target?.trim().orEmpty()
-        val replyText = command.replyText?.trim().orEmpty()
+        val replyText = command.replyText.orEmpty()
         if (target.isBlank() || replyText.isBlank()) return Reply("Specify who to reply to and what to say.", false)
         val matching = items.filter {
             CommunicationPolicy.recipientKey(it.sender) == CommunicationPolicy.recipientKey(target) && it.replyAction != null
@@ -255,19 +274,24 @@ class MateNotificationListener : NotificationListenerService() {
             if (controls == null) return Reply("Enable Mate screen controls or add a trust rule to confirm replies.", false)
             if (!controls.confirm("Reply to ${chosen.sender}?\n\n$replyText", controls.currentPackage().orEmpty())) {
                 app.autonomy.recordAudit("comms.notification_reply", "Cancelled reply to ${chosen.sender}", "T2", "REJECTED", "Cancelled")
-                return Reply("Cancelled.", false)
+                return Reply("Cancelled.", ExecutionOutcome.CANCELLED)
             }
         }
         val fillIn = Intent()
         val results = Bundle().apply { putCharSequence(remoteInput.resultKey, replyText) }
         RemoteInput.addResultsToIntent(action.remoteInputs, fillIn, results)
-        return try {
-            action.actionIntent.send(this, 0, fillIn)
-            app.autonomy.recordAudit("comms.notification_reply", "Replied to ${chosen.sender}", "T2", eval.decision.name, "Completed")
-            Reply("Reply sent to ${chosen.sender}.")
-        } catch (_: Exception) {
-            app.autonomy.recordAudit("comms.notification_reply", "Failed reply to ${chosen.sender}", "T2", eval.decision.name, "Failed")
-            Reply("Could not send notification reply.", false)
+        val reply = app.dispatches.dispatch(execution, "notification_reply") {
+            if (activeNotifications.orEmpty().none { it.key == chosen.key }) {
+                return@dispatch Reply("The notification was removed before reply.", false)
+            }
+            try {
+                action.actionIntent.send(this, 0, fillIn)
+                Reply("Reply requested for ${chosen.sender}. The app did not expose delivery status.", ExecutionOutcome.DISPATCH_REQUESTED)
+            } catch (_: android.app.PendingIntent.CanceledException) {
+                Reply("The app withdrew its notification reply action.", false)
+            }
         }
+        app.autonomy.recordAudit("comms.notification_reply", "Notification reply to ${chosen.sender}", "T2", eval.decision.name, reply.outcome.label)
+        return reply
     }
 }
