@@ -1,5 +1,8 @@
 package dev.mate.tools
 
+import dev.mate.commands.ExecutionOutcome
+import dev.mate.commands.MessageEvidence
+
 /** Risk classification assigned to each tool (enforced by AutonomyPolicyEngine in Phase 4). */
 enum class RiskTier {
     /** Passive / read-only local query. */
@@ -121,18 +124,40 @@ data class ToolExecutionContext(
     val recentApp: String? = null,
     val scheduledRunId: String? = null,
     val allowNetwork: Boolean = false,
-    val extras: Map<String, Any?> = emptyMap()
+    val extras: Map<String, Any?> = emptyMap(),
+    val workflowId: String? = null,
+    val workflowNodeId: String? = null,
+    val scheduledChainId: Long? = null,
+    val approvalId: Long? = null,
+    val scheduledForegroundAuthorized: Boolean = false,
+    val scheduledDeadlineMs: Long = 0L
 )
 
 data class ToolResult(
-    val success: Boolean,
+    val outcome: ExecutionOutcome,
     val output: String,
-    val dispatched: Boolean = false,
     val data: Map<String, String> = emptyMap(),
-    val awaitingInput: Boolean = false,
-    val needsUnlock: Boolean = false,
-    val errorCode: String? = null
-)
+    val errorCode: String? = null,
+    val messageEvidence: MessageEvidence? = null
+) {
+    constructor(
+        success: Boolean,
+        output: String,
+        dispatched: Boolean = false,
+        data: Map<String, String> = emptyMap(),
+        awaitingInput: Boolean = false,
+        needsUnlock: Boolean = false,
+        errorCode: String? = null
+    ) : this(
+        ExecutionOutcome.fromLegacy(success, dispatched, awaitingInput, needsUnlock),
+        output, data, errorCode
+    )
+
+    val success get() = outcome.verified
+    val dispatched get() = outcome.dispatched
+    val awaitingInput get() = outcome.awaitingInput
+    val needsUnlock get() = outcome == ExecutionOutcome.PAUSED_UNLOCK
+}
 
 data class ToolDescriptor(
     val id: String,

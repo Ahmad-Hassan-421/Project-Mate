@@ -1,5 +1,8 @@
 package dev.mate.tools
 
+import dev.mate.commands.ExecutionOutcome
+import dev.mate.commands.MessageEvidence
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeout
@@ -46,12 +49,15 @@ data class ReActTraceStep(
 
 data class ReActOutcome(
     val finalResponse: String,
-    val success: Boolean,
+    val outcome: ExecutionOutcome,
     val steps: List<ReActTraceStep>,
-    val awaitingInput: Boolean = false,
-    val needsUnlock: Boolean = false,
-    val usedModel: String
-)
+    val usedModel: String,
+    val messageEvidence: MessageEvidence? = null
+) {
+    val success get() = outcome.verified
+    val awaitingInput get() = outcome.awaitingInput
+    val needsUnlock get() = outcome == ExecutionOutcome.PAUSED_UNLOCK
+}
 
 /**
  * Deliberative Tier-2 ReAct loop (Thought -> ToolCall -> Observation -> FinalResponse).
@@ -74,7 +80,7 @@ class AutonReActEngine(
     ): ReActOutcome {
         val trace = mutableListOf<ReActTraceStep>()
         val seenCalls = HashSet<String>()
-        var usedModel = llmEngine.activeProviderName()
+        var usedModel = "No local inference"
 
         val systemPrompt = buildString {
             appendLine("You are Auton 2.0, an offline-first mobile agent.")
@@ -82,6 +88,7 @@ class AutonReActEngine(
             appendLine("1) {\"thought\":\"...\",\"action\":\"tool_call\",\"tool\":\"<tool_id>\",\"params\":{...}}")
             appendLine("2) {\"thought\":\"...\",\"action\":\"final_response\",\"response\":\"...\"}")
             appendLine("Prefer NATIVE_API / INTENT_OR_PROVIDER tools over ACCESSIBILITY_UI_FALLBACK.")
+            appendLine("Describe only results established by tool observations. Ask for missing input without claiming an action ran.")
         }
 
         val messages = mutableListOf(
@@ -104,7 +111,7 @@ class AutonReActEngine(
                 stateFlow.value = AutonExecutionState.Failed(msg)
                 return ReActOutcome(
                     finalResponse = msg,
-                    success = false,
+                    outcome = ExecutionOutcome.FAILED,
                     steps = trace,
                     usedModel = usedModel
                 )
@@ -117,13 +124,23 @@ class AutonReActEngine(
             if (action == "final_response" || (!obj.containsKey("tool") && obj.containsKey("response"))) {
                 val responseText = obj["response"]?.toString()?.trim().orEmpty()
                     .ifBlank { "Done." }
-                val stepOk = trace.isEmpty() || trace.any { it.observation?.startsWith("SUCCESS:") == true }
+                val lastFailure = trace.lastOrNull { it.observation?.startsWith("FAILED:") == true }?.observation
+                val outcome = when {
+                    trace.isEmpty() -> ExecutionOutcome.NEEDS_CLARIFICATION
+                    lastFailure == null -> ExecutionOutcome.SUCCEEDED
+                    trace.any { it.observation?.startsWith("SUCCESS:") == true } -> ExecutionOutcome.PARTIALLY_COMPLETED
+                    else -> ExecutionOutcome.FAILED
+                }
+                val verifiedResponse = when {
+                    trace.isEmpty() -> "Which supported action would you like me to perform?"
+                    lastFailure != null -> "${outcome.label}. ${lastFailure.removePrefix("FAILED:").trim()}"
+                    else -> responseText
+                }
                 trace += ReActTraceStep(stepIndex = step, thought = thought, isFinal = true)
-                stateFlow.value = if (stepOk) AutonExecutionState.Completed(responseText)
-                else AutonExecutionState.Failed(responseText)
+                stateFlow.value = AutonExecutionState.fromTool(outcome, verifiedResponse)
                 return ReActOutcome(
-                    finalResponse = responseText,
-                    success = stepOk,
+                    finalResponse = verifiedResponse,
+                    outcome = outcome,
                     steps = trace,
                     usedModel = usedModel
                 )
@@ -139,6 +156,14 @@ class AutonReActEngine(
                 trace += ReActTraceStep(step, thought, toolId, rawParams, obs)
                 messages += LlmMessage("user", "OBSERVATION: $obs")
                 continue
+            }
+
+            if (tool.riskTier >= RiskTier.T2 && ctx.extras["dagApproved"] != true) {
+                val output = "${tool.name} requires an explicit command or approval."
+                val outcome = ExecutionOutcome.NEEDS_CLARIFICATION
+                trace += ReActTraceStep(step, thought, toolId, observation = output)
+                stateFlow.value = AutonExecutionState.fromTool(outcome, output)
+                return ReActOutcome(output, outcome, trace, usedModel)
             }
 
             val validated = tool.parameterSchema.validate(rawParams)
@@ -159,10 +184,12 @@ class AutonReActEngine(
             }
 
             if (tool.requiresNetwork && !ctx.allowNetwork) {
-                val obs = "FAILED: Network tool '$toolId' blocked because offline mode is active."
+                val msg = "Network tool '$toolId' is blocked in offline mode."
+                val outcome = ExecutionOutcome.WAITING_NETWORK
+                val obs = "${outcome.label}: $msg"
                 trace += ReActTraceStep(step, thought, toolId, rawParams, obs)
-                messages += LlmMessage("user", "OBSERVATION: $obs")
-                continue
+                stateFlow.value = AutonExecutionState.fromTool(outcome, msg)
+                return ReActOutcome(msg, outcome, trace, usedModel)
             }
 
             if (tool.requiresForeground && ctx.isDeviceLocked) {
@@ -171,36 +198,44 @@ class AutonReActEngine(
                 stateFlow.value = AutonExecutionState.WaitingUnlock(msg)
                 return ReActOutcome(
                     finalResponse = msg,
-                    success = false,
+                    outcome = ExecutionOutcome.PAUSED_UNLOCK,
                     steps = trace,
-                    needsUnlock = true,
                     usedModel = usedModel
                 )
             }
 
             stateFlow.value = AutonExecutionState.ExecutingTool(tool.name, tool.executionLayer)
             val result = try {
-                withTimeout(stepTimeoutMs) { tool.execute(params, ctx) }
+                withTimeout(stepTimeoutMs) { tool.execute(params, ctx.copy(extras = ctx.extras + ("reactStep" to step))) }
             } catch (_: TimeoutCancellationException) {
-                ToolResult(success = false, output = "${tool.name} timed out.", errorCode = "TIMEOUT")
+                val outcome = if (tool.riskTier >= RiskTier.T2) ExecutionOutcome.OUTCOME_UNKNOWN else ExecutionOutcome.FAILED
+                ToolResult(outcome, "${tool.name} timed out.", errorCode = "TIMEOUT")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
-                ToolResult(success = false, output = e.message ?: "${tool.name} failed.", errorCode = "EXCEPTION")
+                if (tool.riskTier >= RiskTier.T2) {
+                    ToolResult(ExecutionOutcome.OUTCOME_UNKNOWN, "${tool.name} stopped without reliable outcome evidence.", errorCode = "EXCEPTION")
+                } else {
+                    ToolResult(success = false, output = e.message ?: "${tool.name} failed.", errorCode = "EXCEPTION")
+                }
             }
 
-            val prefix = if (result.success) "SUCCESS:" else "FAILED:"
+            val prefix = when (result.outcome) {
+                ExecutionOutcome.SUCCEEDED -> "SUCCESS:"
+                ExecutionOutcome.FAILED -> "FAILED:"
+                else -> "${result.outcome.label}:"
+            }
             val observation = "$prefix ${result.output}"
             trace += ReActTraceStep(step, thought, toolId, rawParams, observation)
 
-            if (result.awaitingInput || result.needsUnlock) {
-                stateFlow.value = if (result.needsUnlock) AutonExecutionState.WaitingUnlock(result.output)
-                else AutonExecutionState.Completed(result.output)
+            if (result.outcome !in setOf(ExecutionOutcome.SUCCEEDED, ExecutionOutcome.FAILED)) {
+                stateFlow.value = AutonExecutionState.fromTool(result.outcome, result.output)
                 return ReActOutcome(
                     finalResponse = result.output,
-                    success = result.success,
+                    outcome = result.outcome,
                     steps = trace,
-                    awaitingInput = result.awaitingInput,
-                    needsUnlock = result.needsUnlock,
-                    usedModel = usedModel
+                    usedModel = usedModel,
+                    messageEvidence = result.messageEvidence
                 )
             }
 
@@ -212,11 +247,11 @@ class AutonReActEngine(
             ?.observation?.removePrefix("SUCCESS:")?.trim()
         val summary = lastSuccess?.ifBlank { null }
             ?: "Reached the maximum reasoning limit ($maxSteps steps) without completing the request."
-        val ok = lastSuccess != null
-        stateFlow.value = if (ok) AutonExecutionState.Completed(summary) else AutonExecutionState.Failed(summary)
+        val outcome = if (lastSuccess != null) ExecutionOutcome.PARTIALLY_COMPLETED else ExecutionOutcome.FAILED
+        stateFlow.value = AutonExecutionState.fromTool(outcome, summary)
         return ReActOutcome(
             finalResponse = summary,
-            success = ok,
+            outcome = outcome,
             steps = trace,
             usedModel = usedModel
         )

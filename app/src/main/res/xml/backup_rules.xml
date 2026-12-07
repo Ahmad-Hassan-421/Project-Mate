@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="connector_credentials.xml" />
+    <exclude domain="sharedpref" path="agent.xml" />
+    <exclude domain="sharedpref" path="quiet_guard_audio.xml" />
+</full-backup-content>

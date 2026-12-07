@@ -47,7 +47,7 @@ class ScreenIntelligenceTest {
         assertEquals(AgentCommand.Select("number 4"),AgentParser.parse("Select number 4"))
     }
     @Test fun tenSecondsStartsAtReadinessAndDoesNotTruncateSpeech() {
-        val window=CommandListeningWindow()
+        val window=CommandListeningWindow(10_000)
         assertFalse(window.expired(99999))
         window.ready(500)
         window.ready(2000) // A provider restart must not reset the original window.

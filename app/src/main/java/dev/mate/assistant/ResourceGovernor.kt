@@ -24,11 +24,20 @@ internal class ResourceGovernor(private val app: MateApp) {
         val thermalSevere: Boolean
     )
 
-    fun snapshot(): ResourceSnapshot {
+    private fun memoryInfo(): ActivityManager.MemoryInfo {
         val am = app.getSystemService(ActivityManager::class.java)
         val memInfo = ActivityManager.MemoryInfo()
         am?.getMemoryInfo(memInfo)
+        return memInfo
+    }
 
+    fun hasMemoryHeadroom(requiredMb: Long): Boolean {
+        val memory = memoryInfo()
+        return !memory.lowMemory && memory.availMem / (1024L * 1024L) >= requiredMb
+    }
+
+    fun snapshot(): ResourceSnapshot {
+        val memInfo = memoryInfo()
         val batteryIntent = app.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
@@ -53,9 +62,11 @@ internal class ResourceGovernor(private val app: MateApp) {
     }
 
     fun enforceDiscipline(trimLevel: Int? = null): Boolean {
-        val snap = snapshot()
         val trimTriggered = trimLevel != null && trimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
-        if (trimTriggered || snap.lowMemory || snap.availRamMb < 400L || snap.thermalSevere || (snap.powerSaveMode && !snap.isCharging)) {
+        if (trimTriggered || snapshot().let {
+                it.lowMemory || it.availRamMb < 400L || it.thermalSevere || (it.powerSaveMode && !it.isCharging)
+            }
+        ) {
             app.auton.llmEngine.evictOnMemoryPressure()
             app.auton.slmProvider.release()
             return true

@@ -50,6 +50,7 @@ class MateLanguageEvaluationTest {
     }
 
     @Test fun developmentExamples() = verify("training.tsv")
+    @Test fun phaseSixDevelopmentExamples() = verify("phase6_development.tsv")
     @Test fun heldOutExamples() = verify("heldout.tsv")
 
     @Test fun catalogCoverageAndDataSeparation() {
@@ -60,7 +61,36 @@ class MateLanguageEvaluationTest {
             assertEquals(7, row.size)
             assertTrue(row.all(String::isNotBlank))
         }
-        assertTrue(rows("training.tsv").map { it[0] }.toSet().intersect(rows("heldout.tsv").map { it[0] }.toSet()).isEmpty())
+        val development = rows("training.tsv") + rows("phase6_development.tsv")
+        assertTrue(development.map { it[0] }.toSet().intersect(rows("heldout.tsv").map { it[0] }.toSet()).isEmpty())
+    }
+
+    @Test fun recentReferencesUseTheirOwnTimestamps() {
+        val memory = SessionMemory(100L)
+        memory.recordContact("Riley Chen", 1000L)
+        memory.recordQuery("fixture", 1000L)
+        memory.recordApp("Calculator", 1100L)
+        assertEquals("message Riley Chen saying bring it", memory.resolveCoreference("message her bring it", 1050L))
+        assertEquals("message her bring it", memory.resolveCoreference("message her bring it", 1101L))
+        assertEquals("search for it", memory.resolveCoreference("search for it", 1101L))
+        assertEquals("open Calculator", memory.resolveCoreference("open that app", 1101L))
+    }
+
+    @Test fun followUpSchedulesOnlyTheLatestVerifiedReadOnlyFact() {
+        val memory = SessionMemory(100L)
+        val input = "Can you do that again after five minutes?"
+        fun plan(now: Long) = AutonReasoner.plan(input, "", memory, emptyList(), false, .75, .10, now).command
+        val fact = AgentCommand.Facts(Command.BATTERY)
+        assertTrue(plan(1000L) is AgentCommand.Clarify)
+        memory.recordCommandResult(fact, ExecutionOutcome.SUCCEEDED, 1000L)
+        val scheduled = plan(1010L) as AgentCommand.ScheduledChain
+        assertEquals(listOf(fact), AgentParser.parseChainSteps(scheduled.stepsRaw))
+        assertEquals(301010L, TimeScheduleParser.parseTimeSpec(scheduled.timeSpec, 1010L))
+        assertTrue(plan(1101L) is AgentCommand.Clarify)
+        memory.recordCommandResult(AgentCommand.Communicate(CommunicationKind.Message, "Fixture", "hi"), ExecutionOutcome.SUCCEEDED, 1020L)
+        assertTrue(plan(1021L) is AgentCommand.Clarify)
+        memory.recordCommandResult(fact, ExecutionOutcome.FAILED, 1030L)
+        assertTrue(plan(1031L) is AgentCommand.Clarify)
     }
 
     @Test fun recipientSelectionAndGuardedLearning() {

@@ -6,7 +6,9 @@ import dev.mate.commands.AgentCommand
 import dev.mate.commands.AgentParser
 import dev.mate.commands.CommunicationKind
 import dev.mate.commands.CommunicationPolicy
+import dev.mate.commands.ExecutionOutcome
 import dev.mate.commands.Reply
+import dev.mate.tools.ScheduledExecutionMode
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
@@ -37,7 +39,7 @@ class MateCommandSchedulingTest : InstrumentationTestCase() {
                 val requestedAt = now + index
                 val command = AgentParser.parse(sample.first) as AgentCommand.ScheduledChain
                 val reply = TasksExecutor(app).handleScheduledChain(command, requestedAt = requestedAt)
-                assertTrue(reply.body, reply.completed)
+                assertEquals(reply.body, ExecutionOutcome.SCHEDULED, reply.outcome)
                 val chain = dao.observeScheduledChains().first().single { it.createdAt == requestedAt }
                 ids.add(chain.id)
                 ReminderScheduler.cancelChain(app, chain.id)
@@ -52,7 +54,8 @@ class MateCommandSchedulingTest : InstrumentationTestCase() {
             prefs.defaultMessagingApp = ""
             val noApp = AgentParser.parse("Send MateFixture helo a minute from now") as AgentCommand.ScheduledChain
             assertTrue(TasksExecutor(app).handleScheduledChain(noApp).body.startsWith("Which app"))
-            assertTrue(TasksExecutor(app).handleScheduledChain(noApp, conversationApp = "WhatsApp", requestedAt = now + 20).completed)
+            assertEquals(ExecutionOutcome.SCHEDULED,
+                TasksExecutor(app).handleScheduledChain(noApp, conversationApp = "WhatsApp", requestedAt = now + 20).outcome)
             val contextual = dao.observeScheduledChains().first().single { it.createdAt == now + 20 }
             ids.add(contextual.id)
             ReminderScheduler.cancelChain(app, contextual.id)
@@ -109,7 +112,7 @@ class MateCommandSchedulingTest : InstrumentationTestCase() {
                 while (dao.findChain(id)?.status in listOf("Scheduled", "Running")) delay(100)
             }
             val completed = dao.findChain(id)
-            assertEquals("Completed", completed?.status)
+            assertEquals(ExecutionOutcome.SUCCEEDED.label, completed?.status)
             assertTrue(System.currentTimeMillis() >= chain.triggerAtMs)
             assertTrue(completed?.lastOutput.orEmpty().contains("battery", true))
             assertNull(ReminderScheduler.runChain(app, app, id, early = true) { error("Task was dispatched twice") })
@@ -124,11 +127,30 @@ class MateCommandSchedulingTest : InstrumentationTestCase() {
         assertNull("Use an isolated Mate installation with screen controls off", MateControls.active)
         val dao = app.tasksStore.tasks()
         val chain = ScheduledChainEntity(title = "Isolated permission fixture", stepsRaw = "Open Calculator",
-            triggerAtMs = System.currentTimeMillis() - 1, timeZone = "UTC")
+            triggerAtMs = System.currentTimeMillis() - 1, timeZone = "UTC",
+            executionMode = ScheduledExecutionMode.ALLOW_FOREGROUND.name)
         val id = dao.insertChain(chain)
         try {
-            ReminderScheduler.runChain(app, app, id) { error("An app task executed without screen controls") }
+            val result = ReminderScheduler.runChain(app, app, id)
+            assertTrue(result?.outcome in setOf(ExecutionOutcome.WAITING_PERMISSIONS, ExecutionOutcome.PAUSED_UNLOCK))
             assertTrue(dao.findChain(id)?.status in setOf("Pending unlock", "Pending controls"))
+        } finally {
+            dao.deleteChain(id)
+        }
+        Unit
+    }
+
+    fun testExpiredMissionDoesNotCallExecutorEvenWhenRunNowIsRequested() = runBlocking {
+        val dao = app.tasksStore.tasks()
+        val now = System.currentTimeMillis()
+        val id = dao.insertChain(ScheduledChainEntity(
+            title = "Expired fixture", stepsRaw = "Check battery", triggerAtMs = now - 60_000,
+            timeZone = "UTC", expiresAtMs = now - 1
+        ))
+        try {
+            val result = ReminderScheduler.runChain(app, app, id, early = true) { error("An expired mission executed") }
+            assertEquals(ExecutionOutcome.EXPIRED, result?.outcome)
+            assertEquals("Expired", dao.findChain(id)?.status)
         } finally {
             dao.deleteChain(id)
         }

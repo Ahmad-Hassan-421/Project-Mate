@@ -9,8 +9,11 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import dev.mate.commands.AgentCommand
+import android.os.UserManager
+import androidx.room.withTransaction
+import dev.mate.commands.ExecutionOutcome
 import dev.mate.commands.Reply
+import dev.mate.tools.ScheduledExecutionMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,9 +30,20 @@ internal object ReminderScheduler {
     const val ACTION_CHAIN_DUE = "dev.mate.assistant.CHAIN_DUE"
     private val timerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val chainExecution = Mutex()
+
+    internal suspend fun <T> changeSchedule(block: suspend () -> T): T? {
+        if (!chainExecution.tryLock()) return null
+        return try { block() } finally { chainExecution.unlock() }
+    }
     @Volatile internal var hasWaitingChains: Boolean = false
     private val inProcessChains = java.util.concurrent.ConcurrentHashMap<Long, kotlinx.coroutines.Job>()
     private val inProcessReminders = java.util.concurrent.ConcurrentHashMap<Long, kotlinx.coroutines.Job>()
+
+    enum class AlarmTiming(val description: String) {
+        EXACT("Requested an exact Android alarm. System restrictions can still delay execution."),
+        INEXACT("Android registered an inexact alarm and may deliver it later."),
+        UNAVAILABLE("Android could not register an alarm. Mate will check for it when it next runs.")
+    }
 
     fun parseTimeSpec(spec: String?, nowMs: Long = System.currentTimeMillis(), zone: ZoneId = ZoneId.systemDefault()): Long =
         dev.mate.commands.TimeScheduleParser.parseTimeSpec(spec, nowMs, zone)
@@ -68,13 +82,13 @@ internal object ReminderScheduler {
         am.cancel(reminderPendingIntent(context, id, ""))
     }
 
-    fun scheduleChain(context: Context, chain: ScheduledChainEntity) {
-        if (chain.status != "Scheduled" || chain.triggerAtMs <= System.currentTimeMillis()) return
+    fun scheduleChain(context: Context, chain: ScheduledChainEntity): AlarmTiming {
+        if (chain.status != "Scheduled" || chain.triggerAtMs <= System.currentTimeMillis()) return AlarmTiming.UNAVAILABLE
         val am = context.getSystemService(AlarmManager::class.java)
-        if (am != null) {
-            val pi = chainPendingIntent(context, chain.id, chain.title)
+        val timing = if (am != null) {
+            val pi = chainPendingIntent(context, chain.id)
             scheduleSafeExactOrIdle(am, chain.triggerAtMs, pi)
-        }
+        } else AlarmTiming.UNAVAILABLE
         // Keep an exact lightweight coroutine timer for short-horizon schedules (<30m) so 1-min commands fire accurately
         val remaining = chain.triggerAtMs - System.currentTimeMillis()
         if (remaining in 1L..1_800_000L) {
@@ -86,25 +100,26 @@ internal object ReminderScheduler {
                 dispatchDueChain(app, context.applicationContext, chain.id)
             }
         }
+        return timing
     }
 
-    private fun scheduleSafeExactOrIdle(am: AlarmManager, triggerAtMs: Long, operation: PendingIntent) {
+    private fun scheduleSafeExactOrIdle(am: AlarmManager, triggerAtMs: Long, operation: PendingIntent): AlarmTiming {
         val canExact = android.os.Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
         if (canExact) {
             val ok = runCatching {
                 am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, operation)
             }.isSuccess
-            if (ok) return
+            if (ok) return AlarmTiming.EXACT
         }
-        runCatching {
+        return if (runCatching {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, operation)
-        }
+        }.isSuccess) AlarmTiming.INEXACT else AlarmTiming.UNAVAILABLE
     }
 
     fun cancelChain(context: Context, id: Long) {
         inProcessChains.remove(id)?.cancel()
         val am = context.getSystemService(AlarmManager::class.java) ?: return
-        am.cancel(chainPendingIntent(context, id, ""))
+        am.cancel(chainPendingIntent(context, id))
     }
 
     private fun reminderPendingIntent(context: Context, id: Long, title: String): PendingIntent {
@@ -120,11 +135,10 @@ internal object ReminderScheduler {
         )
     }
 
-    private fun chainPendingIntent(context: Context, id: Long, title: String): PendingIntent {
+    private fun chainPendingIntent(context: Context, id: Long): PendingIntent {
         val intent = Intent(context, ReminderReceiver::class.java)
             .setAction(ACTION_CHAIN_DUE)
             .putExtra("chain_id", id)
-            .putExtra("chain_title", title)
         return PendingIntent.getBroadcast(
             context,
             (50000 + id).toInt(),
@@ -133,11 +147,14 @@ internal object ReminderScheduler {
         )
     }
 
-    internal fun notifyUser(context: Context, notifyId: Int, title: String, body: String, chainId: Long = -1L) {
+    internal fun notifyUser(
+        context: Context, notifyId: Int, title: String, body: String, chainId: Long = -1L, quiet: Boolean = false
+    ) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
-        nm.createNotificationChannel(
-            NotificationChannel("mate_reminders", "Mate reminders & schedules", NotificationManager.IMPORTANCE_HIGH)
-        )
+        val channel = if (quiet) NotificationChannel(
+            "mate_quiet_schedules", "Quiet schedules", NotificationManager.IMPORTANCE_LOW
+        ) else NotificationChannel("mate_reminders", "Mate reminders & schedules", NotificationManager.IMPORTANCE_HIGH)
+        nm.createNotificationChannel(channel)
         val launch = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).apply {
             if (chainId > 0L) putExtra("run_chain_id", chainId)
         }
@@ -147,11 +164,12 @@ internal object ReminderScheduler {
             launch,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val notification = Notification.Builder(context, "mate_reminders")
+        val notification = Notification.Builder(context, channel.id)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle(title)
             .setContentText(body)
             .setContentIntent(open)
+            .setOnlyAlertOnce(true)
             .setAutoCancel(true)
             .build()
         nm.notify(notifyId, notification)
@@ -162,11 +180,23 @@ internal object ReminderScheduler {
             context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() == true
 
     internal suspend fun resumeDueChains(app: MateApp) {
+        if (app.getSystemService(UserManager::class.java)?.isUserUnlocked == false) return
         app.schedulerRecovery.await()
         val due = app.tasksStore.tasks().dueChains(System.currentTimeMillis())
         hasWaitingChains = due.isNotEmpty()
         for (chain in due) dispatchDueChain(app, app, chain.id)
         hasWaitingChains = app.tasksStore.tasks().dueChains(System.currentTimeMillis()).isNotEmpty()
+    }
+
+    internal suspend fun rearmWaitingDeadlines(app: MateApp) {
+        app.tasksStore.tasks().waitingChainsWithDeadlines().forEach { rearmDeadline(app, it) }
+    }
+
+    private fun rearmDeadline(context: Context, chain: ScheduledChainEntity) {
+        val deadline = ScheduledPayload.deadline(chain)
+        if (deadline <= System.currentTimeMillis()) return
+        val manager = context.getSystemService(AlarmManager::class.java) ?: return
+        scheduleSafeExactOrIdle(manager, deadline, chainPendingIntent(context, chain.id))
     }
 
     internal suspend fun dispatchDueChain(app: MateApp, context: Context, chainId: Long) {
@@ -176,27 +206,29 @@ internal object ReminderScheduler {
     }
 
     internal suspend fun runChain(app: MateApp, context: Context, chainId: Long, early: Boolean = false,
-        execute: suspend (ScheduledChainEntity) -> Reply = { app.orchestrator.executeScheduledChain(context, it) }): Reply? = chainExecution.withLock {
+        execute: suspend (ScheduledChainEntity) -> Reply = { app.orchestrator.executeScheduledChain(context, it, early) }): Reply? = chainExecution.withLock {
+        if (context.getSystemService(UserManager::class.java)?.isUserUnlocked == false) return null
         app.schedulerRecovery.await()
         val dao = app.tasksStore.tasks()
         val chain = dao.findChain(chainId) ?: return null
-        if (chain.status !in setOf("Scheduled", "Pending unlock", "Pending controls")) return null
         val now = System.currentTimeMillis()
         if (!early && chain.triggerAtMs > now) return null
-        val parsed = ScheduledPayload.decode(chain.stepsRaw)
-        val needsUi = parsed.any {
-            it !is AgentCommand.Facts && it !is AgentCommand.Calculate && it !is AgentCommand.Note &&
-                it !is AgentCommand.Ban && it !is AgentCommand.DeviceControl && it !is AgentCommand.Notifications
-        }
-        val locked = context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
-        if (needsUi && (locked || MateControls.active == null)) {
-            val reason = if (locked) "Waiting for phone unlock." else "Enable Mate screen controls."
-            val status = if (locked) "Pending unlock" else "Pending controls"
-            hasWaitingChains = true
-            if (dao.waitForAccess(chainId, now, status, reason) > 0) {
-                notifyUser(context, (60000 + chainId).toInt(), "Scheduled command ready", reason, chainId)
+        val deadline = ScheduledPayload.deadline(chain)
+        val quiet = chain.executionMode != ScheduledExecutionMode.ALLOW_FOREGROUND.name
+        if (deadline > 0 && now >= deadline) {
+            val expired = app.tasksStore.withTransaction {
+                val changed = dao.expireChain(chainId) == 1
+                if (changed) {
+                    dao.expireChainGraph(chainId, now)
+                    dao.expireChainApprovals(chainId, now)
+                }
+                changed
             }
-            return Reply(reason, false)
+            if (!expired) return null
+            cancelChain(context, chainId)
+            val reply = Reply("The execution deadline passed.", ExecutionOutcome.EXPIRED)
+            notifyUser(context, (60000 + chainId).toInt(), "Scheduled command · Expired", reply.body, chainId, quiet)
+            return reply
         }
         if (dao.claimChain(chainId, now, early) != 1) return null
         cancelChain(context, chainId)
@@ -208,15 +240,25 @@ internal object ReminderScheduler {
             }
             throw cancelled
         } catch (_: Exception) {
-            Reply("Execution was interrupted. Check the target app before trying again.", false, true)
+            Reply("Execution was interrupted. Check the target app before trying again.", ExecutionOutcome.OUTCOME_UNKNOWN)
         }
-        val status = when {
-            reply.completed -> "Completed"
-            reply.dispatched -> "Outcome unknown"
-            else -> "Failed"
+        val status = reply.outcome.label
+        val graph = dao.findGraphByChain(chainId)
+        val shouldNotify = if (graph != null && (graph.status == reply.outcome.name ||
+                graph.status == "RUNNING" && reply.outcome == ExecutionOutcome.OUTCOME_UNKNOWN)) {
+            dao.finishChainFromGraph(chainId, graph.graphId, graph.status, status, reply.body) > 0
+        } else if (graph == null || graph.status == "PENDING") {
+            dao.finishChain(chainId, status, reply.body)
+            true
+        } else false
+        if (reply.outcome.waiting) {
+            rearmDeadline(context, chain)
+            hasWaitingChains = true
         }
-        dao.finishChain(chainId, status, reply.body)
-        notifyUser(context, (60000 + chainId).toInt(), "Scheduled command · $status", reply.body)
+        if (shouldNotify && status != chain.status) {
+            val details = if (app.preferences.privacyMode) status else reply.body
+            notifyUser(context, (60000 + chainId).toInt(), "Scheduled command · $status", details, chainId, quiet)
+        }
         return reply
     }
 }

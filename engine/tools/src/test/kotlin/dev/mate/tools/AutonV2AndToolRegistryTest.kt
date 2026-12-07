@@ -8,6 +8,84 @@ import org.junit.Test
 
 class AutonV2AndToolRegistryTest {
 
+    @Test fun structuredInterpretationReportsActualLocalProviderAndMissingSlots() {
+        val reasoner = AutonReasonerV2(ToolRegistry(), LocalLlmEngine())
+        fun interpret(raw: String, lessons: List<AutonLesson> = emptyList()) = checkNotNull(reasoner.plan(
+            raw, "", SessionMemory(), lessons, true, .70, .08, nowMs = 1000L
+        ).interpretation)
+        val fact = interpret("battery status")
+        assertEquals(InterpretationProvider.RULES, fact.provider)
+        assertEquals("battery", fact.parameters["fact"])
+        assertFalse(fact.requiresClarification)
+        val typo = interpret("opne Calculator")
+        assertEquals(AgentCommand.Open("Calculator"), typo.command)
+        assertEquals(InterpretationProvider.HEURISTIC, typo.provider)
+        val sequence = interpret("Pehle Calculator kholo, phir home screen par wapas ajao")
+        assertEquals(listOf("Open", "Home"), sequence.steps.map { it.intent })
+        assertEquals(InterpretationProvider.HEURISTIC, sequence.provider)
+        val missing = interpret("Send a message")
+        assertEquals(Understanding.MISSING_INFORMATION, missing.understanding)
+        assertEquals(setOf("recipient", "message"), missing.missing)
+        assertTrue(missing.requiresClarification)
+        assertNotNull(missing.clarification)
+        val lesson = AutonLesson(kind = AutonReasoner.KIND_PHRASE_FIX, patternKey = "power check please",
+            contextPkg = "", resolution = "battery status", failureReason = "", failCount = 1, successCount = 1, updatedAt = 1000L)
+        assertEquals(InterpretationProvider.LEARNED_PHRASE, interpret("power check please", listOf(lesson)).provider)
+        assertEquals(Understanding.UNRECOGNIZED, interpret("unrecognized fixture syllables").understanding)
+    }
+
+    @Test
+    fun reActStopsAtAnUnverifiedDispatchAndUsesTheToolEvidence() = runBlocking {
+        val registry = ToolRegistry()
+        val evidence = dev.mate.commands.MessageEvidence.OUTGOING_BUBBLE_OBSERVED
+        registry.register(dummyTool("fixture.message", ExecutionLayer.NATIVE_API) { _, _ ->
+            ToolResult(evidence.outcome, "Outgoing bubble observed.", messageEvidence = evidence)
+        })
+        var requests = 0
+        val provider = object : LlmInferenceProvider {
+            override val id = "fixture"
+            override val displayName = "Fixture"
+            override val isAvailable = true
+            override suspend fun generate(request: LlmCompletionRequest): Result<String> {
+                requests++
+                return Result.success(if (requests == 1) {
+                    """{"action":"tool_call","tool":"fixture.message","params":{}}"""
+                } else {
+                    """{"action":"final_response","response":"Message delivered."}"""
+                })
+            }
+        }
+        val state = MutableStateFlow<AutonExecutionState>(AutonExecutionState.Idle)
+        val result = AutonReActEngine(registry, LocalLlmEngine(provider))
+            .run("Fixture message", DeviceStateSnapshot(), testCtx(), state)
+        assertEquals(1, requests)
+        assertEquals(evidence.outcome, result.outcome)
+        assertEquals(evidence, result.messageEvidence)
+        assertEquals("Outgoing bubble observed.", result.finalResponse)
+        assertFalse(result.success)
+    }
+
+    @Test
+    fun reActCannotAuthorizeAnExternalAction() = runBlocking {
+        val registry = ToolRegistry()
+        var invocations = 0
+        registry.register(dummyTool("fixture.external", ExecutionLayer.INTENT_OR_PROVIDER, risk = RiskTier.T2) { _, _ ->
+            invocations++
+            ToolResult(true, "Fixture")
+        })
+        val provider = object : LlmInferenceProvider {
+            override val id = "fixture"
+            override val displayName = "Fixture"
+            override val isAvailable = true
+            override suspend fun generate(request: LlmCompletionRequest): Result<String> =
+                Result.success("""{"action":"tool_call","tool":"fixture.external","params":{}}""")
+        }
+        val flow = MutableStateFlow<AutonExecutionState>(AutonExecutionState.Idle)
+        val outcome = AutonReActEngine(registry, LocalLlmEngine(provider)).run("Fixture", DeviceStateSnapshot(), testCtx(), flow)
+        assertEquals(ExecutionOutcome.NEEDS_CLARIFICATION, outcome.outcome)
+        assertEquals(0, invocations)
+    }
+
     private fun testCtx(locked: Boolean = false, allowNetwork: Boolean = false) = ToolExecutionContext(
         threadId = "t1",
         requestId = "r1",
@@ -25,6 +103,7 @@ class AutonV2AndToolRegistryTest {
         requiresForeground: Boolean = false,
         canRun: Boolean = true,
         schema: ToolSchema = ToolSchema(),
+        risk: RiskTier = RiskTier.T1,
         exec: suspend (ToolParams, ToolExecutionContext) -> ToolResult
     ): AgentTool = object : AgentTool {
         override val id: String = id
@@ -32,7 +111,7 @@ class AutonV2AndToolRegistryTest {
         override val description: String = "Tool $id"
         override val capabilities: Set<String> = caps
         override val parameterSchema: ToolSchema = schema
-        override val riskTier: RiskTier = RiskTier.T1
+        override val riskTier: RiskTier = risk
         override val executionLayer: ExecutionLayer = layer
         override val requiresForeground: Boolean = requiresForeground
         override val requiresNetwork: Boolean = false

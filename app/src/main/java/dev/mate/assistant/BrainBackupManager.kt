@@ -3,8 +3,14 @@ package dev.mate.assistant
 import android.net.Uri
 import androidx.room.withTransaction
 import dev.mate.memory.BrainCrypto
+import dev.mate.memory.BrainBackupFormat
+import dev.mate.memory.BrainBackupGroup
+import dev.mate.memory.BrainBackupSnapshot
 import dev.mate.tools.JsonCodec
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Base64
 import java.util.UUID
@@ -26,211 +32,253 @@ internal data class BrainBackupStats(
         get() = memories + entities + commitments + missions + trustRules + lessons + notes + routines + bannedPeople + bannedRecords + appNicknames
 }
 
+internal data class BrainBackupPreview internal constructor(
+    val snapshot: BrainBackupSnapshot,
+    private val currentCounts: Map<String, Int>,
+    internal val currentAliases: Map<String, List<String>>
+) {
+    fun existing(section: String): Int = currentCounts.getValue(section)
+    fun incoming(section: String): Int = snapshot.count(section)
+}
+
+internal data class BrainRestoreResult(val stats: BrainBackupStats, val pendingAliases: Boolean)
+
 /**
  * Single-file encrypted export & transactional restore of Mate's learned brain
  * (`PBKDF2WithHmacSHA256` + `AES-256-GCM`) via `.matebackup` snapshots.
  */
-internal class BrainBackupManager(private val app: MateApp) {
+internal class BrainBackupManager(
+    private val app: MateApp,
+    private val store: MateTasksStore = app.tasksStore,
+    private val recordRestore: suspend (Boolean) -> Unit = { pendingAliases ->
+        app.autonomy.recordAudit(
+            toolId = "memory.backup", actionSummary = "Restored selected encrypted backup sections", riskTier = "T1",
+            policyDecision = "USER_CONFIRMED", outcomeStatus = if (pendingAliases) "Nickname restore pending" else "Completed"
+        )
+    }
+) {
     companion object {
-        private const val BACKUP_VERSION = 1
-        private const val DB_SCHEMA_VERSION = 5
+        private val restoreLock = Mutex()
     }
 
     suspend fun exportEncrypted(passphrase: String, includePrivacyRedacted: Boolean = false): Pair<ByteArray, BrainBackupStats> =
         withContext(Dispatchers.IO) {
-            val dao = app.tasksStore.tasks()
-            val nicknameStore = AppNicknameStore(app)
-            val memories = dao.allMemoryChunks()
-                .filter { includePrivacyRedacted || !it.privacyRedacted }
-            val entities = dao.allEntities()
-            val commitments = dao.allCommitments()
-            val missions = dao.allMissions()
-            val trustRules = dao.allTrustRules()
-            val lessons = dao.recentLessons()
-            val notes = dao.allNotes()
-            val routines = dao.allRoutines()
-            val bannedPeople = dao.allBannedPeople()
-            val bannedRecords = dao.allBannedCallRecords()
-            val nicknames = nicknameStore.exportAll()
-
-            val encoder = Base64.getEncoder()
-            val payload = mapOf(
-                "backupVersion" to BACKUP_VERSION,
-                "dbSchemaVersion" to DB_SCHEMA_VERSION,
-                "exportedAtMs" to System.currentTimeMillis(),
-                "includePrivacyRedacted" to includePrivacyRedacted,
-                "memories" to memories.map {
-                    mapOf(
-                        "uuid" to it.uuid,
-                        "type" to it.type,
-                        "content" to it.content,
-                        "embeddingB64" to encoder.encodeToString(it.embedding),
-                        "importanceScore" to it.importanceScore.toDouble(),
-                        "createdAt" to it.createdAt,
-                        "updatedAt" to it.updatedAt,
-                        "lastAccessedAt" to it.lastAccessedAt,
-                        "accessCount" to it.accessCount,
-                        "originDeviceId" to it.originDeviceId,
-                        "privacyRedacted" to it.privacyRedacted
-                    )
-                },
-                "entities" to entities.map {
-                    mapOf(
-                        "id" to it.id,
-                        "uuid" to it.uuid,
-                        "kind" to it.kind,
-                        "name" to it.name,
-                        "canonicalKey" to it.canonicalKey,
-                        "metadataJson" to it.metadataJson,
-                        "updatedAt" to it.updatedAt,
-                        "originDeviceId" to it.originDeviceId
-                    )
-                },
-                "commitments" to commitments.map {
-                    mapOf(
-                        "uuid" to it.uuid,
-                        "title" to it.title,
-                        "counterpartyEntityId" to it.counterpartyEntityId,
-                        "dueAt" to it.dueAt,
-                        "status" to it.status,
-                        "sourceRef" to it.sourceRef,
-                        "confidence" to it.confidence.toDouble(),
-                        "createdAt" to it.createdAt,
-                        "updatedAt" to it.updatedAt,
-                        "originDeviceId" to it.originDeviceId
-                    )
-                },
-                "missions" to missions.map {
-                    mapOf(
-                        "uuid" to it.uuid,
-                        "title" to it.title,
-                        "goalPrompt" to it.goalPrompt,
-                        "triggerSpecJson" to it.triggerSpecJson,
-                        "conditionRule" to it.conditionRule,
-                        "actionGraphTemplate" to it.actionGraphTemplate,
-                        "autonomyTierCap" to it.autonomyTierCap,
-                        "cooldownMinutes" to it.cooldownMinutes,
-                        "quietHoursPolicy" to it.quietHoursPolicy,
-                        "status" to it.status,
-                        "lastTriggeredAtMs" to it.lastTriggeredAtMs,
-                        "createdAt" to it.createdAt,
-                        "updatedAt" to it.updatedAt,
-                        "originDeviceId" to it.originDeviceId
-                    )
-                },
-                "trustRules" to trustRules.map {
-                    mapOf(
-                        "uuid" to it.uuid,
-                        "toolId" to it.toolId,
-                        "scopePattern" to it.scopePattern,
-                        "maxRiskTier" to it.maxRiskTier,
-                        "enabled" to it.enabled,
-                        "expiresAtMs" to it.expiresAtMs,
-                        "createdAt" to it.createdAt,
-                        "updatedAt" to it.updatedAt,
-                        "originDeviceId" to it.originDeviceId
-                    )
-                },
-                "lessons" to lessons.map {
-                    mapOf(
-                        "kind" to it.kind,
-                        "patternKey" to it.patternKey,
-                        "contextPkg" to it.contextPkg,
-                        "resolution" to it.resolution,
-                        "failureReason" to it.failureReason,
-                        "failCount" to it.failCount,
-                        "successCount" to it.successCount,
-                        "updatedAt" to it.updatedAt
-                    )
-                },
-                "notes" to notes.map {
-                    mapOf("content" to it.content, "createdAt" to it.createdAt)
-                },
-                "routines" to routines.map {
-                    mapOf("name" to it.name, "stepsRaw" to it.stepsRaw, "createdAt" to it.createdAt)
-                },
-                "bannedPeople" to bannedPeople.map {
-                    mapOf(
-                        "kind" to it.kind,
-                        "displayName" to it.displayName,
-                        "identifier" to it.identifier,
-                        "normalizedKey" to it.normalizedKey,
-                        "muteMessages" to it.muteMessages,
-                        "autoAnswer" to it.autoAnswer,
-                        "createdAt" to it.createdAt
-                    )
-                },
-                "bannedCallRecords" to bannedRecords.map {
-                    mapOf(
-                        "source" to it.source,
-                        "personLabel" to it.personLabel,
-                        "identifier" to it.identifier,
-                        "actionTaken" to it.actionTaken,
-                        "durationSec" to it.durationSec,
-                        "createdAt" to it.createdAt
-                    )
-                },
-                "appNicknames" to nicknames
-            )
-
+            val (payload, stats) = store.withTransaction { exportSnapshot(includePrivacyRedacted) }
             val jsonBytes = JsonCodec.encode(payload).toByteArray(Charsets.UTF_8)
-            val encrypted = BrainCrypto.encrypt(jsonBytes, passphrase)
-            val stats = BrainBackupStats(
-                memories = memories.size,
-                entities = entities.size,
-                commitments = commitments.size,
-                missions = missions.size,
-                trustRules = trustRules.size,
-                lessons = lessons.size,
-                notes = notes.size,
-                routines = routines.size,
-                bannedPeople = bannedPeople.size,
-                bannedRecords = bannedRecords.size,
-                appNicknames = nicknames.values.sumOf { it.size }
-            )
+            val encrypted = try {
+                BrainBackupFormat.decode(jsonBytes, MateTasksStore.SCHEMA_VERSION)
+                BrainCrypto.encrypt(jsonBytes, passphrase)
+            } finally { jsonBytes.fill(0) }
             encrypted to stats
         }
 
-    suspend fun restoreEncrypted(bytes: ByteArray, passphrase: String): BrainBackupStats =
+    private suspend fun exportSnapshot(includePrivacyRedacted: Boolean): Pair<Map<String, Any?>, BrainBackupStats> {
+        val dao = store.tasks()
+        val nicknameStore = AppNicknameStore(app)
+        val nicknames = nicknameStore.exportAll()
+        val counts = currentCounts(nicknames)
+        require(counts.values.all { it <= 2_500 } && counts.values.sum() <= 5_000) { "Stored data exceeds the supported backup record limit." }
+        val memories = dao.allMemoryChunks()
+            .filter { includePrivacyRedacted || !it.privacyRedacted }
+        val entities = dao.allEntities()
+        val commitments = dao.allCommitments()
+        val missions = dao.allMissions()
+        val trustRules = dao.allTrustRules()
+        val lessons = dao.allBackupLessons()
+        val notes = dao.allNotes()
+        val routines = dao.allRoutines()
+        val bannedPeople = dao.allBannedPeople()
+        val bannedRecords = dao.allBannedCallRecords()
+
+        val encoder = Base64.getEncoder()
+        val payload = mapOf(
+            "backupVersion" to BrainBackupFormat.CURRENT_VERSION,
+            "dbSchemaVersion" to MateTasksStore.SCHEMA_VERSION,
+            "exportedAtMs" to System.currentTimeMillis(),
+            "includePrivacyRedacted" to includePrivacyRedacted,
+            "memories" to memories.map {
+                mapOf(
+                    "uuid" to it.uuid,
+                    "type" to it.type,
+                    "content" to it.content,
+                    "embeddingB64" to encoder.encodeToString(it.embedding),
+                    "importanceScore" to it.importanceScore.toDouble(),
+                    "createdAt" to it.createdAt,
+                    "updatedAt" to it.updatedAt,
+                    "lastAccessedAt" to it.lastAccessedAt,
+                    "accessCount" to it.accessCount,
+                    "originDeviceId" to it.originDeviceId,
+                    "privacyRedacted" to it.privacyRedacted
+                )
+            },
+            "entities" to entities.map {
+                mapOf(
+                    "id" to it.id,
+                    "uuid" to it.uuid,
+                    "kind" to it.kind,
+                    "name" to it.name,
+                    "canonicalKey" to it.canonicalKey,
+                    "metadataJson" to it.metadataJson,
+                    "updatedAt" to it.updatedAt,
+                    "originDeviceId" to it.originDeviceId
+                )
+            },
+            "commitments" to commitments.map {
+                mapOf(
+                    "uuid" to it.uuid,
+                    "title" to it.title,
+                    "counterpartyEntityId" to it.counterpartyEntityId,
+                    "dueAt" to it.dueAt,
+                    "status" to it.status,
+                    "sourceRef" to it.sourceRef,
+                    "confidence" to it.confidence.toDouble(),
+                    "createdAt" to it.createdAt,
+                    "updatedAt" to it.updatedAt,
+                    "originDeviceId" to it.originDeviceId
+                )
+            },
+            "missions" to missions.map {
+                mapOf(
+                    "uuid" to it.uuid,
+                    "title" to it.title,
+                    "goalPrompt" to it.goalPrompt,
+                    "triggerSpecJson" to it.triggerSpecJson,
+                    "conditionRule" to it.conditionRule,
+                    "actionGraphTemplate" to it.actionGraphTemplate,
+                    "autonomyTierCap" to it.autonomyTierCap,
+                    "cooldownMinutes" to it.cooldownMinutes,
+                    "quietHoursPolicy" to it.quietHoursPolicy,
+                    "status" to it.status,
+                    "lastTriggeredAtMs" to it.lastTriggeredAtMs,
+                    "createdAt" to it.createdAt,
+                    "updatedAt" to it.updatedAt,
+                    "originDeviceId" to it.originDeviceId
+                )
+            },
+            "trustRules" to trustRules.map {
+                mapOf(
+                    "uuid" to it.uuid,
+                    "toolId" to it.toolId,
+                    "scopePattern" to it.scopePattern,
+                    "maxRiskTier" to it.maxRiskTier,
+                    "enabled" to it.enabled,
+                    "expiresAtMs" to it.expiresAtMs,
+                    "createdAt" to it.createdAt,
+                    "updatedAt" to it.updatedAt,
+                    "originDeviceId" to it.originDeviceId
+                )
+            },
+            "lessons" to lessons.map {
+                mapOf(
+                    "kind" to it.kind,
+                    "patternKey" to it.patternKey,
+                    "contextPkg" to it.contextPkg,
+                    "resolution" to it.resolution,
+                    "failureReason" to it.failureReason,
+                    "failCount" to it.failCount,
+                    "successCount" to it.successCount,
+                    "updatedAt" to it.updatedAt
+                )
+            },
+            "notes" to notes.map {
+                mapOf("content" to it.content, "createdAt" to it.createdAt)
+            },
+            "routines" to routines.map {
+                mapOf("name" to it.name, "stepsRaw" to it.stepsRaw, "createdAt" to it.createdAt)
+            },
+            "bannedPeople" to bannedPeople.map {
+                mapOf(
+                    "kind" to it.kind,
+                    "displayName" to it.displayName,
+                    "identifier" to it.identifier,
+                    "normalizedKey" to it.normalizedKey,
+                    "muteMessages" to it.muteMessages,
+                    "autoAnswer" to it.autoAnswer,
+                    "createdAt" to it.createdAt,
+                    "enabled" to it.enabled
+                )
+            },
+            "bannedCallRecords" to bannedRecords.map {
+                mapOf(
+                    "source" to it.source,
+                    "personLabel" to it.personLabel,
+                    "identifier" to it.identifier,
+                    "actionTaken" to it.actionTaken,
+                    "durationSec" to it.durationSec,
+                    "createdAt" to it.createdAt
+                )
+            },
+            "appNicknames" to nicknames
+        )
+
+        val stats = BrainBackupStats(
+            memories = memories.size,
+            entities = entities.size,
+            commitments = commitments.size,
+            missions = missions.size,
+            trustRules = trustRules.size,
+            lessons = lessons.size,
+            notes = notes.size,
+            routines = routines.size,
+            bannedPeople = bannedPeople.size,
+            bannedRecords = bannedRecords.size,
+            appNicknames = nicknames.values.sumOf { it.size }
+        )
+        return payload to stats
+    }
+
+    suspend fun previewEncrypted(bytes: ByteArray, passphrase: String): BrainBackupPreview =
         withContext(Dispatchers.IO) {
-            val plaintext = BrainCrypto.decrypt(bytes, passphrase).toString(Charsets.UTF_8)
-            val root = JsonCodec.parseObject(plaintext).getOrElse {
-                throw IllegalArgumentException("Decrypted backup JSON was invalid.")
-            }
-            val version = (root["backupVersion"] as? Number)?.toInt()
-                ?: throw IllegalArgumentException("Missing backupVersion in snapshot.")
-            if (version != BACKUP_VERSION) {
-                throw IllegalArgumentException("Unsupported backup version: $version.")
-            }
+            val plaintext = BrainCrypto.decrypt(bytes, passphrase)
+            val snapshot = try { BrainBackupFormat.decode(plaintext, MateTasksStore.SCHEMA_VERSION) } finally { plaintext.fill(0) }
+            val aliases = AppNicknameStore(app).exportAll()
+            BrainBackupPreview(snapshot, currentCounts(aliases), aliases)
+        }
+
+    suspend fun restore(preview: BrainBackupPreview, selected: Set<BrainBackupGroup>, confirmedSensitive: Set<BrainBackupGroup>): BrainRestoreResult =
+        withContext(Dispatchers.IO) { restoreLock.withLock {
+            require(selected.isNotEmpty()) { "Choose at least one data group to restore." }
+            require(selected.filter { it.sensitive }.all { it in confirmedSensitive }) { "Confirm each selected restricted data group." }
+            val fields = selected.flatMap { it.sections }.toSet()
+            fun rows(section: String) = if (section in fields) preview.snapshot.rows(section) else emptyList()
 
             val decoder = Base64.getDecoder()
-            val memoriesList = asObjectList(root["memories"])
-            val entitiesList = asObjectList(root["entities"])
-            val commitmentsList = asObjectList(root["commitments"])
-            val missionsList = asObjectList(root["missions"])
-            val trustRulesList = asObjectList(root["trustRules"])
-            val lessonsList = asObjectList(root["lessons"])
-            val notesList = asObjectList(root["notes"])
-            val routinesList = asObjectList(root["routines"])
-            val bannedPeopleList = asObjectList(root["bannedPeople"])
-            val bannedRecordsList = asObjectList(root["bannedCallRecords"])
-            @Suppress("UNCHECKED_CAST")
-            val nicknamesMap = (root["appNicknames"] as? Map<String, Any?>).orEmpty().mapValues { (_, v) ->
-                (v as? List<*>)?.mapNotNull { it?.toString() }.orEmpty()
-            }
+            val memoriesList = rows("memories")
+            val entitiesList = rows("entities")
+            val commitmentsList = rows("commitments")
+            val missionsList = rows("missions")
+            val trustRulesList = rows("trustRules")
+            val lessonsList = rows("lessons")
+            val notesList = rows("notes")
+            val routinesList = rows("routines")
+            val bannedPeopleList = rows("bannedPeople")
+            val bannedRecordsList = rows("bannedCallRecords")
+            val restoreAliases = BrainBackupGroup.ALIASES in selected
+            val nicknamesMap = if (restoreAliases) preview.snapshot.appNicknames else emptyMap()
 
-            val dao = app.tasksStore.tasks()
-            app.tasksStore.withTransaction {
-                dao.clearMemoryChunks()
-                dao.clearCommitments()
-                dao.clearEntities()
-                dao.clearMissions()
-                dao.clearTrustRules()
-                dao.clearLessons()
-                dao.clearNotes()
-                dao.clearRoutines()
-                dao.clearBannedPeople()
-                dao.clearBannedCallRecords()
+            val dao = store.tasks()
+            store.withTransaction {
+                val aliases = AppNicknameStore(app).exportAll()
+                val current = currentCounts(aliases)
+                require(fields.all { current[it] == preview.existing(it) } && (!restoreAliases || aliases == preview.currentAliases)) {
+                    "Stored data changed since the preview. Open the backup again to review current counts."
+                }
+                if (restoreAliases) {
+                    check(dao.pendingBackupAliasRestore() == null) { "Finish or discard the pending nickname restore first." }
+                    dao.stageBackupAliasRestore(BackupAliasRestoreEntity(aliasesJson = JsonCodec.encode(nicknamesMap), previousJson = JsonCodec.encode(aliases)))
+                }
+                if (BrainBackupGroup.CONTEXT in selected) {
+                    dao.clearMemoryChunks()
+                    dao.clearCommitments()
+                    dao.clearEntities()
+                }
+                if (BrainBackupGroup.MISSIONS in selected) dao.clearMissions()
+                if (BrainBackupGroup.TRUST in selected) dao.clearTrustRules()
+                if (BrainBackupGroup.LESSONS in selected) dao.clearLessons()
+                if (BrainBackupGroup.NOTES in selected) dao.clearNotes()
+                if (BrainBackupGroup.ROUTINES in selected) dao.clearRoutines()
+                if (BrainBackupGroup.GUARD in selected) dao.clearBannedPeople()
+                if (BrainBackupGroup.GUARD_ACTIVITY in selected) dao.clearBannedCallRecords()
 
                 val entityIdMap = HashMap<Long, Long>()
                 for (row in entitiesList) {
@@ -251,7 +299,7 @@ internal class BrainBackupManager(private val app: MateApp) {
 
                 for (row in memoriesList) {
                     val b64 = str(row, "embeddingB64")
-                    val emb = if (b64.isNotBlank()) runCatching { decoder.decode(b64) }.getOrDefault(ByteArray(0)) else ByteArray(0)
+                    val emb = decoder.decode(b64)
                     dao.insertMemoryChunk(
                         MemoryChunkEntity(
                             uuid = str(row, "uuid").ifBlank { UUID.randomUUID().toString() },
@@ -300,7 +348,7 @@ internal class BrainBackupManager(private val app: MateApp) {
                             autonomyTierCap = str(row, "autonomyTierCap").ifBlank { "T1" },
                             cooldownMinutes = (row["cooldownMinutes"] as? Number)?.toInt() ?: 60,
                             quietHoursPolicy = str(row, "quietHoursPolicy").ifBlank { "BATCH_FOR_BRIEFING" },
-                            status = str(row, "status").ifBlank { "ACTIVE" },
+                            status = "PAUSED",
                             lastTriggeredAtMs = numLong(row, "lastTriggeredAtMs", 0L),
                             createdAt = numLong(row, "createdAt", System.currentTimeMillis()),
                             updatedAt = numLong(row, "updatedAt", System.currentTimeMillis()),
@@ -316,7 +364,7 @@ internal class BrainBackupManager(private val app: MateApp) {
                             toolId = str(row, "toolId"),
                             scopePattern = str(row, "scopePattern").ifBlank { "*" },
                             maxRiskTier = str(row, "maxRiskTier").ifBlank { "T2" },
-                            enabled = (row["enabled"] as? Boolean) ?: true,
+                            enabled = false,
                             expiresAtMs = numLong(row, "expiresAtMs", 0L),
                             createdAt = numLong(row, "createdAt", System.currentTimeMillis()),
                             updatedAt = numLong(row, "updatedAt", System.currentTimeMillis()),
@@ -357,7 +405,8 @@ internal class BrainBackupManager(private val app: MateApp) {
                             normalizedKey = str(row, "normalizedKey"),
                             muteMessages = (row["muteMessages"] as? Boolean) ?: true,
                             autoAnswer = (row["autoAnswer"] as? Boolean) ?: true,
-                            createdAt = numLong(row, "createdAt", System.currentTimeMillis())
+                            createdAt = numLong(row, "createdAt", System.currentTimeMillis()),
+                            enabled = false
                         )
                     )
                 }
@@ -376,7 +425,7 @@ internal class BrainBackupManager(private val app: MateApp) {
                 }
             }
 
-            AppNicknameStore(app).replaceAll(nicknamesMap)
+            val pendingAliases = restoreAliases && !withContext(NonCancellable) { recoverAliasRestoreLocked() }
 
             val stats = BrainBackupStats(
                 memories = memoriesList.size,
@@ -391,36 +440,49 @@ internal class BrainBackupManager(private val app: MateApp) {
                 bannedRecords = bannedRecordsList.size,
                 appNicknames = nicknamesMap.values.sumOf { it.size }
             )
-            app.autonomy.recordAudit(
-                toolId = "memory.backup",
-                actionSummary = "Restored ${stats.total} items from encrypted .matebackup",
-                riskTier = "T1",
-                policyDecision = "AUTO_ALLOW",
-                outcomeStatus = "Completed"
-            )
-            stats
-        }
+            withContext(NonCancellable) {
+                runCatching { recordRestore(pendingAliases) }
+            }
+            BrainRestoreResult(stats, pendingAliases)
+        } }
 
     suspend fun exportToUri(uri: Uri, passphrase: String, includePrivacyRedacted: Boolean = false): BrainBackupStats =
         withContext(Dispatchers.IO) {
             val (bytes, stats) = exportEncrypted(passphrase, includePrivacyRedacted)
-            app.contentResolver.openOutputStream(uri)?.use { out ->
+            app.contentResolver.openOutputStream(uri, "wt")?.use { out ->
                 out.write(bytes)
                 out.flush()
             } ?: throw IllegalStateException("Could not open backup destination for writing.")
             stats
         }
 
-    suspend fun importFromUri(uri: Uri, passphrase: String): BrainBackupStats =
+    suspend fun previewFromUri(uri: Uri, passphrase: String): BrainBackupPreview =
         withContext(Dispatchers.IO) {
-            val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            val input = app.contentResolver.openInputStream(uri)
                 ?: throw IllegalStateException("Could not read selected backup file.")
-            restoreEncrypted(bytes, passphrase)
+            val bytes = try { BrainCrypto.readEnvelope(input) } finally { input.close() }
+            previewEncrypted(bytes, passphrase)
         }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun asObjectList(raw: Any?): List<Map<String, Any?>> =
-        (raw as? List<*>)?.mapNotNull { it as? Map<String, Any?> }.orEmpty()
+    suspend fun recoverAliasRestore(): Boolean = withContext(Dispatchers.IO) { restoreLock.withLock { recoverAliasRestoreLocked() } }
+
+    suspend fun discardPendingAliases() = withContext(Dispatchers.IO) { restoreLock.withLock { store.tasks().clearBackupAliasRestore() } }
+
+    private suspend fun recoverAliasRestoreLocked(): Boolean {
+        val dao = store.tasks()
+        val entry = dao.pendingBackupAliasRestore() ?: return true
+        val aliases = runCatching { BrainBackupFormat.validateAliases(JsonCodec.parseStrictObject(entry.aliasesJson).getOrThrow()) }.getOrNull() ?: return false
+        val previous = runCatching { BrainBackupFormat.validateAliases(JsonCodec.parseStrictObject(entry.previousJson).getOrThrow()) }.getOrNull() ?: return false
+        val nicknames = AppNicknameStore(app)
+        val actual = nicknames.exportAll()
+        if (actual != previous && actual != aliases) return false
+        if (!nicknames.replaceAll(aliases, durable = true)) return false
+        dao.clearBackupAliasRestore()
+        return true
+    }
+
+    private suspend fun currentCounts(nicknames: Map<String, List<String>>): Map<String, Int> =
+        store.tasks().backupSectionCounts().associate { it.section to it.count } + ("appNicknames" to nicknames.values.sumOf { it.size })
 
     private fun str(map: Map<String, Any?>, key: String): String = map[key]?.toString().orEmpty()
 

@@ -1,3 +1,4 @@
 <resources>
     <string name="controls_description">Runs a single click, scroll or swipe you requested in Mate. Open the target app and use the Mate accessibility shortcut to review and run the action. Screen images are processed on this phone and discarded.</string>
+    <string name="mate_version">Mate %1$s · Android assistant</string>
 </resources>

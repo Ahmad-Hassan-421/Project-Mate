@@ -3,6 +3,8 @@ package dev.mate.assistant
 import androidx.room.*
 import kotlinx.coroutines.flow.Flow
 
+internal const val INTERPRETATION_STEP = "Interpretation provider"
+data class HistoryAttribution(val requestId: String, val status: String)
 // Each row is one atomic, read-only command attempt with its user and assistant messages.
 @Entity(tableName = "exchanges", indices = [Index("threadId")])
 data class Exchange(
@@ -28,11 +30,17 @@ interface ExchangeDao {
     @Query("SELECT * FROM exchanges ORDER BY createdAt ASC, rowid ASC")
     fun observe(): Flow<List<Exchange>>
 
-    @Query("DELETE FROM exchanges WHERE createdAt >= :start AND createdAt < :end")
-    suspend fun deleteRange(start: Long, end: Long)
+    @Query("DELETE FROM exchanges WHERE createdAt >= :start AND createdAt < :end AND status NOT IN ('Running','Awaiting input','Awaiting approval')")
+    suspend fun deleteRange(start: Long, end: Long): Int
 
-    @Query("UPDATE exchanges SET answer = :message, completed = :completed, status = CASE WHEN :completed = 1 THEN 'Completed' ELSE 'Failed' END WHERE requestId = :id")
-    suspend fun result(id: String, message: String, completed: Boolean)
+    @Query("DELETE FROM exchanges WHERE threadId = :thread AND NOT EXISTS (SELECT 1 FROM exchanges e WHERE e.threadId = :thread AND e.status IN ('Running','Awaiting input','Awaiting approval'))")
+    suspend fun deleteThread(thread: String): Int
+
+    @Query("DELETE FROM exchanges WHERE requestId = :id AND status NOT IN ('Running','Awaiting input','Awaiting approval')")
+    suspend fun deleteExchange(id: String): Int
+
+    @Query("UPDATE exchanges SET answer = :message, completed = :completed, status = :status WHERE requestId = :id")
+    suspend fun result(id: String, message: String, completed: Boolean, status: String)
 
     @Query("UPDATE exchanges SET answer = 'Screen command interrupted.', status = 'Interrupted' WHERE completed = 0 AND answer = :waiting AND createdAt <= :before")
     suspend fun interruptOldRequests(waiting: String, before: Long)
@@ -48,6 +56,9 @@ interface ExchangeDao {
 
     @Query("SELECT * FROM execution_steps WHERE requestId = :id ORDER BY id")
     fun steps(id: String): Flow<List<ExecutionStep>>
+
+    @Query("SELECT requestId, status FROM execution_steps WHERE action = 'Interpretation provider' ORDER BY id")
+    fun observeAttribution(): Flow<List<HistoryAttribution>>
 
     @Query("UPDATE exchanges SET answer = 'Execution interrupted by process restart.', status = 'Interrupted' WHERE status = 'Running'")
     suspend fun recover()

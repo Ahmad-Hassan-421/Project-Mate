@@ -11,19 +11,33 @@ data class AutonV2Plan(
     val thought: AutonThought,
     val tier: Int, // 1 = Reflex Fast-Path, 2 = ReAct Deliberative Loop
     val preferredToolId: String? = null,
-    val preferredCapability: String? = null
+    val preferredCapability: String? = null,
+    val interpretation: CommandInterpretation? = null
 )
+
+data class CommandInterpretation(
+    val intent: String?,
+    val parameters: Map<String, Any?>,
+    val command: AgentCommand,
+    val provider: InterpretationProvider,
+    val understanding: Understanding,
+    val missing: Set<String> = emptySet(),
+    val clarification: String? = null,
+    val steps: List<CommandInterpretation> = emptyList()
+) {
+    val requiresClarification get() = understanding != Understanding.UNDERSTOOD
+}
 
 data class AutonV2Outcome(
     val output: String,
-    val success: Boolean,
-    val dispatched: Boolean = false,
-    val awaitingInput: Boolean = false,
-    val needsUnlock: Boolean = false,
+    val outcome: ExecutionOutcome,
     val tierUsed: Int,
     val modelUsed: String,
-    val trace: List<ReActTraceStep> = emptyList()
-)
+    val trace: List<ReActTraceStep> = emptyList(),
+    val messageEvidence: MessageEvidence? = null
+) {
+    val success get() = outcome.verified
+}
 
 /**
  * Auton 2.0 Hybrid Reasoning Engine.
@@ -82,7 +96,48 @@ class AutonReasonerV2(
             thought = thought,
             tier = tier,
             preferredToolId = toolId,
-            preferredCapability = capability
+            preferredCapability = capability,
+            interpretation = interpretCommand(base.command, base.thought.provider)
+        )
+    }
+
+    fun interpretCommand(command: AgentCommand, provider: InterpretationProvider): CommandInterpretation {
+        val children = when (command) {
+            is AgentCommand.Compound -> command.actions
+            is AgentCommand.ScheduledChain -> AgentParser.parseChainSteps(command.stepsRaw)
+            is AgentCommand.ScheduledBatch -> command.chains
+            else -> emptyList()
+        }.map { interpretCommand(it, provider) }
+        val missing = when (command) {
+            is AgentCommand.Clarify -> command.missing
+            is AgentCommand.Select -> if (command.label.isNullOrBlank()) setOf("label") else emptySet()
+            is AgentCommand.Type -> if (command.text.isNullOrBlank()) setOf("text") else emptySet()
+            is AgentCommand.Search -> if (command.query.isNullOrBlank()) setOf("query") else emptySet()
+            is AgentCommand.Gemini -> if (command.query.isNullOrBlank()) setOf("query") else emptySet()
+            else -> emptySet()
+        } + children.flatMap { it.missing }
+        val understanding = when {
+            command is AgentCommand.Unknown -> Understanding.UNRECOGNIZED
+            missing.isNotEmpty() -> Understanding.MISSING_INFORMATION
+            command is AgentCommand.Clarify || children.any { it.requiresClarification } -> Understanding.AMBIGUOUS
+            else -> Understanding.UNDERSTOOD
+        }
+        val parameters = when (command) {
+            is AgentCommand.ScheduledChain -> mapOf("timeSpec" to command.timeSpec)
+            is AgentCommand.CloudQuery -> mapOf("query" to command.prompt)
+            is AgentCommand.Routine -> mapOf("action" to command.action, "name" to command.name, "steps" to command.stepsRaw)
+            is AgentCommand.Clarify, is AgentCommand.Unknown -> emptyMap()
+            else -> paramsForCommand(command, "").filterKeys { it != "command" && it != "raw" }
+        }
+        return CommandInterpretation(
+            intent = if (command is AgentCommand.Clarify || command is AgentCommand.Unknown) null else command.javaClass.simpleName,
+            parameters = parameters,
+            command = command,
+            provider = provider,
+            understanding = understanding,
+            missing = missing,
+            clarification = (command as? AgentCommand.Clarify)?.question ?: children.firstNotNullOfOrNull { it.clarification },
+            steps = children
         )
     }
 
@@ -107,10 +162,8 @@ class AutonReasonerV2(
                 updateTerminalState(res)
                 return AutonV2Outcome(
                     output = res.output,
-                    success = res.success,
-                    dispatched = res.dispatched,
-                    awaitingInput = res.awaitingInput,
-                    needsUnlock = res.needsUnlock,
+                    outcome = res.outcome,
+                    messageEvidence = res.messageEvidence,
                     tierUsed = 1,
                     modelUsed = "$MODEL_NAME · Reflex",
                     trace = listOf(
@@ -151,10 +204,8 @@ class AutonReasonerV2(
                 updateTerminalState(res)
                 return AutonV2Outcome(
                     output = res.output,
-                    success = res.success,
-                    dispatched = res.dispatched,
-                    awaitingInput = res.awaitingInput,
-                    needsUnlock = res.needsUnlock,
+                    outcome = res.outcome,
+                    messageEvidence = res.messageEvidence,
                     tierUsed = 1,
                     modelUsed = "$MODEL_NAME · Reflex",
                     trace = listOf(
@@ -176,9 +227,8 @@ class AutonReasonerV2(
         val outcome = reactEngine.run(plan.resolvedInput, snapshot, ctx, _executionState)
         return AutonV2Outcome(
             output = outcome.finalResponse,
-            success = outcome.success,
-            awaitingInput = outcome.awaitingInput,
-            needsUnlock = outcome.needsUnlock,
+            outcome = outcome.outcome,
+            messageEvidence = outcome.messageEvidence,
             tierUsed = 2,
             modelUsed = outcome.usedModel,
             trace = outcome.steps
@@ -186,11 +236,7 @@ class AutonReasonerV2(
     }
 
     private fun updateTerminalState(res: ToolResult) {
-        _executionState.value = when {
-            res.needsUnlock -> AutonExecutionState.WaitingUnlock(res.output)
-            res.success || res.awaitingInput || res.dispatched -> AutonExecutionState.Completed(res.output)
-            else -> AutonExecutionState.Failed(res.output)
-        }
+        _executionState.value = AutonExecutionState.fromTool(res.outcome, res.output)
     }
 
     fun mapCommandToTarget(command: AgentCommand): Pair<String?, String?> = when (command) {

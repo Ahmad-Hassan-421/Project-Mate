@@ -4,31 +4,34 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo as Node
 import dev.mate.commands.*
 import dev.mate.tools.RiskTier
+import dev.mate.tools.ToolExecutionContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Only explicit communication commands enter this adapter. Generic clicks still use their normal review. */
 internal class CommunicationActions(private val app: MateApp) {
-    private val duplicateGuard = RecentOutgoingActions()
     private val whatsapp = CommunicationPolicy.whatsappPackage
     private val allowedPackages get() = setOf(whatsapp)
 
-    suspend fun perform(context: Context, request: AgentCommand.Communicate, fromVoice: Boolean,
-        scheduledRunId: String? = null, conversationApp: String? = null, preApproved: Boolean = false): Reply {
-        val scheduledApproved = scheduledRunId != null || preApproved
-        if (!CommunicationPolicy.validRequest(request)) return Reply("Specify one exact recipient and a supported action.", false)
+    suspend fun perform(context: Context, request: AgentCommand.Communicate, execution: ToolExecutionContext): Reply {
+        val scheduled = execution.scheduledChainId != null || execution.scheduledRunId != null
+        val scheduledApproved = scheduled || execution.extras["dagApproved"] == true
+        if (!CommunicationPolicy.validRequest(request)) return Reply("Specify one exact recipient and a supported action.", ExecutionOutcome.NEEDS_CLARIFICATION)
         if (app.getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked)
-            return Reply("Unlock your phone before using communication actions.", false)
-        val service = MateControls.active ?: return Reply("Enable Mate screen controls to verify the recipient.", false)
+            return Reply("Unlock your phone before using communication actions.", ExecutionOutcome.PAUSED_UNLOCK)
+        val service = MateControls.active ?: return Reply("Enable Mate screen controls to verify the recipient.", ExecutionOutcome.WAITING_PERMISSIONS)
         if (request.kind == CommunicationKind.Dial) return dial(service, request.recipient)
+        if (request.kind == CommunicationKind.Message || request.kind == CommunicationKind.VoiceCall) {
+            app.dispatches.priorResult(execution)?.let { return it }
+        }
+        val conversationApp = execution.recentApp.takeUnless { scheduled }
         val appName = request.app ?: CommunicationPolicy.appPackage(conversationApp)
-            ?: app.preferences.defaultMessagingApp.ifBlank { return Reply("Which app should I use? Say ‘On WhatsApp, message…’.", false) }
+            ?: app.preferences.defaultMessagingApp.ifBlank { return Reply("Which app should I use? Say ‘On WhatsApp, message…’.", ExecutionOutcome.NEEDS_CLARIFICATION) }
         if (CommunicationPolicy.appPackage(appName) != whatsapp)
-            return Reply("Mate supports this action in WhatsApp. Specify WhatsApp to continue.", false)
+            return Reply("Mate supports this action in WhatsApp. Specify WhatsApp to continue.", ExecutionOutcome.UNSUPPORTED)
         val opened = InstalledApps(context).open(whatsapp)
         if (!opened.completed) return opened
         val choices = ContactPickerRepository.suggestedNames(app, request.recipient)
@@ -36,12 +39,12 @@ internal class CommunicationActions(private val app: MateApp) {
         val resolvedName = when {
             choices.isEmpty() -> request.recipient
             exact -> choices.single()
-            scheduledApproved -> return Reply("The scheduled recipient needs review. Choose the exact WhatsApp contact and create a new task.", false)
+            scheduledApproved -> return Reply("The scheduled recipient needs review. Choose the exact WhatsApp contact before retrying.", ExecutionOutcome.NEEDS_CLARIFICATION)
             else -> {
                 if (choices.distinctBy(CommunicationPolicy::recipientKey).size != choices.size)
-                    return Reply("Several contacts share that name. Use a distinct contact name in WhatsApp and retry.", false)
+                    return Reply("Several contacts share that name. Use a distinct contact name in WhatsApp and retry.", ExecutionOutcome.NEEDS_CLARIFICATION)
                 service.chooseWhatsAppRecipient(request.recipient, choices.take(6))
-                    ?: return Reply("Choose the exact recipient before sending. Nothing was dispatched.", false)
+                    ?: return Reply("Choose the exact recipient before sending.", ExecutionOutcome.NEEDS_CLARIFICATION)
             }
         }
         val reviewedMatch = !resolvedName.equals(request.recipient, true) || (choices.isNotEmpty() && !exact)
@@ -69,21 +72,21 @@ internal class CommunicationActions(private val app: MateApp) {
             }
             if (!service.confirm(summary, whatsapp)) {
                 app.autonomy.recordAudit("comms.whatsapp", "Cancelled ${request.kind} to $resolvedName", "T2", "REJECTED", "Cancelled")
-                return Reply("Cancelled.", false)
+                return Reply("Cancelled.", ExecutionOutcome.CANCELLED)
             }
         }
-        if (fromVoice && BroVoiceService.active == null) return Reply("The voice session ended before dispatch.", false)
+        if (execution.fromVoice && BroVoiceService.active == null) return Reply("The voice session ended before dispatch.", false)
         val fresh = engine.root(allowedPackages)
         if (fresh.windowId != window || !matchesConversation(engine.nodes(fresh), resolvedName))
             return Reply("The recipient changed. Communication stopped.", false)
-        val reply = if (request.kind == CommunicationKind.Message) send(engine, window, resolvedRequest, confirmed || trustAllowed, scheduledRunId)
-            else call(engine, window, resolvedRequest, confirmed || trustAllowed)
+        val reply = if (request.kind == CommunicationKind.Message) send(engine, window, resolvedRequest, execution)
+            else call(engine, window, resolvedRequest, execution)
         app.autonomy.recordAudit(
             toolId = "comms.whatsapp",
             actionSummary = "${request.kind} -> $resolvedName",
             riskTier = "T2",
             policyDecision = policyEval.decision.name,
-            outcomeStatus = if (reply.completed) "Completed" else "Failed"
+            outcomeStatus = reply.outcome.label
         )
         return reply
     }
@@ -198,9 +201,6 @@ internal class CommunicationActions(private val app: MateApp) {
         return engine.nodes(root).takeIf { matchesConversation(it, request.recipient) }
     }
 
-    private fun reserve(request: AgentCommand.Communicate, reviewed: Boolean, executionId: String? = null): Boolean =
-        reviewed && duplicateGuard.reserve(request, SystemClock.elapsedRealtime(), executionId)
-
     private fun sendControl(node: Node): Boolean = node.isVisibleToUser && node.isEnabled && node.isClickable &&
         !node.isEditable && (node.viewIdResourceName == "$whatsapp:id/send" ||
             node.contentDescription?.toString().equals("Send", true))
@@ -214,7 +214,7 @@ internal class CommunicationActions(private val app: MateApp) {
         return value
     }
 
-    private suspend fun send(engine: AccessibilityEngine, window: Int, request: AgentCommand.Communicate, reviewed: Boolean, executionId: String?): Reply {
+    private suspend fun send(engine: AccessibilityEngine, window: Int, request: AgentCommand.Communicate, execution: ToolExecutionContext): Reply {
         val body = checkNotNull(request.message)
         val initial = conversation(engine, window, request)
         val composer = initial?.let(::editor)
@@ -222,33 +222,45 @@ internal class CommunicationActions(private val app: MateApp) {
         val initialNodes = checkNotNull(initial)
         if (composerValue(engine, initialNodes, composer).isNotBlank())
             return Reply("The chat already has a draft. Clear it before requesting a message.", false)
-        val before = outgoingMatches(initialNodes, body)
-        if (!reserve(request, reviewed, executionId)) return Reply("Sending was blocked by authorization or duplicate protection.", false)
         val text = Bundle().apply { putCharSequence(Node.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, body) }
         if (!composer.performAction(Node.ACTION_SET_TEXT, text)) return Reply("WhatsApp declined the message draft.", false)
-        val target = withTimeoutOrNull(2200) {
+        val ready = withTimeoutOrNull(2200) {
             while (true) {
                 delay(100)
                 val fresh = conversation(engine, window, request) ?: break
                 if (editor(fresh)?.let { composerValue(engine, fresh, it) } != body) continue
                 val send = fresh.singleOrNull(::sendControl)
-                if (send != null) return@withTimeoutOrNull send
+                if (send != null) return@withTimeoutOrNull true
             }
-            null
-        } ?: return Reply("A draft was entered. A verified Send button was unavailable.", false)
-        if (!reviewed) return Reply("Authorization expired. The message remains a draft.", false)
+            false
+        } == true
+        if (!ready) return Reply("A draft was entered. A verified Send button was unavailable.",
+            MessageEvidence.PREPARED.outcome, MessageEvidence.PREPARED)
+
+        return app.dispatches.dispatch(execution, "whatsapp_message") {
+            sendPreparedMessage(engine, window, request, body)
+        }
+    }
+
+    private suspend fun sendPreparedMessage(engine: AccessibilityEngine, window: Int, request: AgentCommand.Communicate, body: String): Reply {
         val verified = conversation(engine, window, request)
         if (verified == null || editor(verified)?.let { composerValue(engine, verified, it) } != body)
             return Reply("The chat or draft changed. No Send was requested.", false)
-        if (!target.refresh() || !target.performAction(Node.ACTION_CLICK)) return Reply("WhatsApp declined Send. Check the draft.", false)
+        val target = verified.singleOrNull(::sendControl)
+        val before = outgoingMatches(verified, body)
+        if (target == null || !target.performAction(Node.ACTION_CLICK)) return Reply(
+            "WhatsApp did not accept Send. Check the draft.", ExecutionOutcome.FAILED, MessageEvidence.PREPARED
+        )
         repeat(15) {
             delay(130)
             val fresh = conversation(engine, window, request) ?: return@repeat
             val entry = editor(fresh) ?: return@repeat
             if (composerValue(engine, fresh, entry).isBlank() && outgoingMatches(fresh, body) > before)
-                return Reply("A new outgoing message appeared in WhatsApp. Delivery status is unavailable.")
+                return Reply("A new outgoing message appeared in WhatsApp. Delivery and read status are unavailable.",
+                    MessageEvidence.OUTGOING_BUBBLE_OBSERVED.outcome, MessageEvidence.OUTGOING_BUBBLE_OBSERVED)
         }
-        return Reply("Send was requested once. WhatsApp did not expose a verifiable result.", false, true)
+        return Reply("Send was requested once. WhatsApp did not expose a verifiable result.",
+            MessageEvidence.SEND_REQUESTED.outcome, MessageEvidence.SEND_REQUESTED)
     }
 
     private fun outgoingMatches(nodes: List<Node>, body: String): Int = nodes.count { node ->
@@ -261,15 +273,16 @@ internal class CommunicationActions(private val app: MateApp) {
             }
     }
 
-    private suspend fun call(engine: AccessibilityEngine, window: Int, request: AgentCommand.Communicate, reviewed: Boolean): Reply {
+    private suspend fun call(engine: AccessibilityEngine, window: Int, request: AgentCommand.Communicate, execution: ToolExecutionContext): Reply {
         if (!app.packageManager.checkPermission(android.Manifest.permission.RECORD_AUDIO, whatsapp)
                 .let { it == android.content.pm.PackageManager.PERMISSION_GRANTED })
             return Reply("WhatsApp needs microphone access before it can place a voice call.", false)
-        val target = conversation(engine, window, request)?.singleOrNull {
-            it.isVisibleToUser && it.isEnabled && it.isClickable && it.contentDescription?.toString().equals("Voice call", true)
-        } ?: return Reply("No unique WhatsApp voice call control was verified.", false)
-        if (!reserve(request, reviewed)) return Reply("Calling was blocked by authorization or duplicate protection.", false)
-        if (!target.performAction(Node.ACTION_CLICK)) return Reply("WhatsApp declined the call request.", false)
-        return Reply("WhatsApp received the call request. Check its screen for call status or any app confirmation.", false, true)
+        return app.dispatches.dispatch(execution, "whatsapp_call") {
+            val target = conversation(engine, window, request)?.singleOrNull {
+                it.isVisibleToUser && it.isEnabled && it.isClickable && it.contentDescription?.toString().equals("Voice call", true)
+            } ?: return@dispatch Reply("No unique WhatsApp voice call control was verified.", false)
+            if (!target.performAction(Node.ACTION_CLICK)) return@dispatch Reply("WhatsApp declined the call request.", false)
+            Reply("WhatsApp received the call request. Check its screen for call status or any app confirmation.", ExecutionOutcome.DISPATCH_REQUESTED)
+        }
     }
 }

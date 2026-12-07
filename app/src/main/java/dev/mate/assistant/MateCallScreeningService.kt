@@ -1,137 +1,88 @@
 package dev.mate.assistant
 
-import android.Manifest
-import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.UserManager
 import android.telecom.Call
 import android.telecom.CallScreeningService
-import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * Screens incoming SIM calls in the background without disturbing active apps or games.
- * Requires Android's Call Screening role and call permissions granted by the user.
- */
+/** Screens identified incoming SIM calls through Android's Call Screening role. */
 class MateCallScreeningService : CallScreeningService() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    @SuppressLint("MissingPermission")
     override fun onScreenCall(callDetails: Call.Details) {
-        if (Build.VERSION.SDK_INT >= 29 && callDetails.callDirection != Call.Details.DIRECTION_INCOMING) {
+        if (Build.VERSION.SDK_INT >= 29 && callDetails.callDirection != Call.Details.DIRECTION_INCOMING) return
+        val app = applicationContext as MateApp
+        val handle = callDetails.handle?.takeIf { it.scheme == "tel" }
+        val number = handle?.schemeSpecificPart
+        if (getSystemService(UserManager::class.java)?.isUserUnlocked == false ||
+            !app.preferences.quietGuardEnabled(QuietGuardControl.SIM) || number.isNullOrBlank()) {
             respondToCall(callDetails, CallResponse.Builder().build())
             return
         }
-        val app = applicationContext as? MateApp ?: run {
-            respondToCall(callDetails, CallResponse.Builder().build())
-            return
-        }
-        val unlocked = getSystemService(UserManager::class.java)?.isUserUnlocked != false
-        if (!unlocked) {
-            respondToCall(callDetails, CallResponse.Builder().build())
-            return
-        }
-        val number = callDetails.handle?.schemeSpecificPart.orEmpty()
         scope.launch {
-            val banned = runCatching { BannedPeopleManager(app).findBannedPhone(number) }.getOrNull()
+            val banned = withTimeoutOrNull(3000) {
+                runCatching { BannedPeopleManager(app).findBannedPhone(number) }.getOrNull()
+            }
             if (banned == null) {
-                withContext(Dispatchers.Main.immediate) {
-                    respondToCall(callDetails, CallResponse.Builder().build())
-                }
+                respondToCall(callDetails, CallResponse.Builder().build())
                 return@launch
             }
-            BannedCallResponder.suppressVibrationTemporarily(app)
-            // Reject and mute before Telecom/InCallUI launches so active apps/games are completely undisturbed
-            val response = CallResponse.Builder()
-                .setDisallowCall(true)
-                .setRejectCall(true)
-                .setSkipNotification(true)
-                .apply { if (Build.VERSION.SDK_INT >= 29) setSilenceCall(true) }
+            val response = CallResponse.Builder().setDisallowCall(true).setRejectCall(true)
+                .setSkipNotification(app.preferences.quietGuardEnabled(QuietGuardControl.NOTIFICATIONS))
                 .build()
-            withContext(Dispatchers.Main.immediate) {
-                respondToCall(callDetails, response)
+            val requested = runCatching { respondToCall(callDetails, response) }.isSuccess
+            if (!BannedCallResponder.shouldHandleCallEvent("sim:${banned.id}")) return@launch
+            val audio = if (requested) BannedCallResponder.suppressVibrationTemporarily(app) else null
+            val notice = requested && app.preferences.quietGuardEnabled(QuietGuardControl.SMS_NOTICE) &&
+                BannedCallResponder.sendSmsNotice(app, number)
+            val details = buildString {
+                append("Incoming caller matched. ")
+                if (requested) append("Rejection requested. Outcome unverified.")
+                else append("Android could not accept the rejection request.")
+                if (audio != null) append(" $audio")
+                if (notice) append(" SMS notice requested.")
             }
-            if (!BannedCallResponder.shouldHandleCallEvent("phone:${banned.id}")) return@launch
-            val smsSent = if (banned.autoAnswer) {
-                BannedCallResponder.sendSmsNotice(app, number.ifBlank { banned.identifier })
-            } else {
-                false
-            }
-            runCatching {
-                app.tasksStore.tasks().insertBannedCallRecord(
-                    BannedCallRecordEntity(
-                        source = "Phone",
-                        personLabel = banned.displayName,
-                        identifier = banned.identifier,
-                        actionTaken = if (smsSent) "Blocked silently in background · Sent SMS ban notice" else "Blocked & muted silently in background"
-                    )
-                )
-            }
+            BannedCallResponder.record(app, "Phone", banned, details)
         }
     }
 
     override fun onDestroy() {
-        super.onDestroy()
         scope.cancel()
+        super.onDestroy()
     }
 }
 
-/** Fallback for API < 29 or when CallScreeningService role is not active. */
+/** Detects an exact caller when the role is unavailable. The phone-state broadcast cannot target a call for rejection. */
 class PhoneCallReceiver : BroadcastReceiver() {
-    @SuppressLint("MissingPermission")
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
-        val app = context.applicationContext as? MateApp ?: return
-        val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
-        if (state != TelephonyManager.EXTRA_STATE_RINGING) return
-        if (CallPermissionHelper.hasCallScreeningRole(context) && Build.VERSION.SDK_INT >= 29) return
-        if (!CallPermissionHelper.hasPhonePermissions(context)) return
+        if (intent.getStringExtra(TelephonyManager.EXTRA_STATE) != TelephonyManager.EXTRA_STATE_RINGING) return
+        val app = context.applicationContext as MateApp
+        if (CallPermissionHelper.hasCallScreeningRole(context) ||
+            !app.preferences.quietGuardEnabled(QuietGuardControl.SIM) ||
+            !CallPermissionHelper.hasPhonePermissions(context) ||
+            context.getSystemService(UserManager::class.java)?.isUserUnlocked == false) return
         @Suppress("DEPRECATION")
         val number = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER) ?: return
         val pending = goAsync()
-        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
+        CoroutineScope(Dispatchers.Main.immediate).launch {
             try {
-                val banned = BannedPeopleManager(app).findBannedPhone(number) ?: return@launch
-                BannedCallResponder.suppressVibrationTemporarily(app)
-                if (!BannedCallResponder.shouldHandleCallEvent("phone:${banned.id}")) return@launch
-                val ended = if (Build.VERSION.SDK_INT >= 28) {
-                    val telecom = context.getSystemService(TelecomManager::class.java)
-                    runCatching {
-                        @Suppress("DEPRECATION")
-                        telecom?.endCall() == true
-                    }.getOrDefault(false)
-                } else {
-                    false
+                val banned = withTimeoutOrNull(3000) { BannedPeopleManager(app).findBannedPhone(number) } ?: return@launch
+                if (BannedCallResponder.shouldHandleCallEvent("sim:${banned.id}")) {
+                    val audio = BannedCallResponder.suppressVibrationTemporarily(app)
+                    val status = "Incoming caller matched. Call screening unavailable."
+                    BannedCallResponder.record(app, "Phone", banned, listOfNotNull(status, audio).joinToString(" "))
                 }
-                val smsSent = if (banned.autoAnswer) {
-                    BannedCallResponder.sendSmsNotice(app, number.ifBlank { banned.identifier })
-                } else {
-                    false
-                }
-                val status = when {
-                    ended && smsSent -> "Declined silently in background · Sent SMS ban notice"
-                    ended -> "Declined silently in background"
-                    else -> "Matched banned incoming call"
-                }
-                app.tasksStore.tasks().insertBannedCallRecord(
-                    BannedCallRecordEntity(
-                        source = "Phone",
-                        personLabel = banned.displayName,
-                        identifier = banned.identifier,
-                        actionTaken = status
-                    )
-                )
             } finally {
                 pending.finish()
             }

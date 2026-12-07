@@ -1,7 +1,6 @@
 package dev.mate.memory
 
 import dev.mate.commands.SessionMemory
-import java.util.Locale
 
 data class WorkingObservation(
     val toolId: String,
@@ -77,20 +76,14 @@ class WorkingContextStore(
     fun recentObservations(): List<WorkingObservation> = observations.toList()
 
     @Synchronized
-    fun resolveCoreference(raw: String, nowMs: Long = System.currentTimeMillis()): String {
+    fun resolveCoreference(raw: String, nowMs: Long = System.currentTimeMillis()): String =
+        session.resolveCoreference(resolveTopicReference(raw, nowMs), nowMs)
+
+    @Synchronized
+    fun resolveTopicReference(raw: String, nowMs: Long = System.currentTimeMillis()): String {
         var resolved = raw
-        val contact = session.lastContact
-        if (!contact.isNullOrBlank() && nowMs - session.updatedAt <= ttlMs) {
-            resolved = resolved.replace(
-                Regex("^(message|text|whatsapp|reply to|call)\\s+(him|her|them)(?:\\s+back)?\\b", RegexOption.IGNORE_CASE)
-            ) { m ->
-                val verb = m.groupValues[1].lowercase(Locale.ROOT)
-                if (verb == "reply to") "reply to $contact" else "$verb $contact"
-            }
-        }
-        resolved = session.resolveCoreference(resolved, nowMs)
         val topic = lastTopicText
-        if (!topic.isNullOrBlank() && nowMs - lastTopicAt <= ttlMs) {
+        if (!topic.isNullOrBlank() && nowMs - lastTopicAt in 0..ttlMs) {
             resolved = resolved.replace(
                 Regex("^remind me(?:\\s+about)?\\s+(that|it)\\b", RegexOption.IGNORE_CASE)
             ) { "remind me to $topic" }

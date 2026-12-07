@@ -7,6 +7,7 @@ import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.mate.memory.BrainBackupGroup
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -33,8 +34,8 @@ class RoomMigrationAndBackupTest {
     )
 
     @Test
-    fun migrateMateTasksStoreV1ToV5PreservesAllV096RowsOnRealAndroidSqlite() {
-        val dbName = "migration-tasks-v1-v5-test"
+    fun migrateMateTasksStoreV1ToV8PreservesAllV096RowsOnRealAndroidSqlite() {
+        val dbName = "migration-tasks-v1-v8-test"
         InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
 
         tasksHelper.createDatabase(dbName, 1).apply {
@@ -50,12 +51,15 @@ class RoomMigrationAndBackupTest {
 
         val migrated = tasksHelper.runMigrationsAndValidate(
             dbName,
-            5,
+            8,
             true,
             MateTasksStore.MIGRATION_1_2,
             MateTasksStore.MIGRATION_2_3,
             MateTasksStore.MIGRATION_3_4,
-            MateTasksStore.MIGRATION_4_5
+            MateTasksStore.MIGRATION_4_5,
+            MateTasksStore.MIGRATION_5_6,
+            MateTasksStore.MIGRATION_6_7,
+            MateTasksStore.MIGRATION_7_8
         )
 
         migrated.query("SELECT title FROM reminders").use { c ->
@@ -64,8 +68,8 @@ class RoomMigrationAndBackupTest {
         migrated.query("SELECT content FROM notes").use { c ->
             assertTrue(c.moveToFirst()); assertEquals("Gate code 4412", c.getString(0))
         }
-        migrated.query("SELECT normalizedKey FROM banned_people").use { c ->
-            assertTrue(c.moveToFirst()); assertEquals("3001234567", c.getString(0))
+        migrated.query("SELECT normalizedKey, enabled FROM banned_people").use { c ->
+            assertTrue(c.moveToFirst()); assertEquals("3001234567", c.getString(0)); assertEquals(1, c.getInt(1))
         }
         migrated.close()
 
@@ -75,7 +79,10 @@ class RoomMigrationAndBackupTest {
                 MateTasksStore.MIGRATION_1_2,
                 MateTasksStore.MIGRATION_2_3,
                 MateTasksStore.MIGRATION_3_4,
-                MateTasksStore.MIGRATION_4_5
+                MateTasksStore.MIGRATION_4_5,
+                MateTasksStore.MIGRATION_5_6,
+                MateTasksStore.MIGRATION_6_7,
+                MateTasksStore.MIGRATION_7_8
             )
             .build()
         try {
@@ -117,43 +124,31 @@ class RoomMigrationAndBackupTest {
     fun encryptedBrainBackupExportsRestoresTransactionallyAndSkipsPrivacyRedactedByDefault() = runBlocking {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val app = ctx.applicationContext as MateApp
-        val dao = app.tasksStore.tasks()
-        val manager = BrainBackupManager(app)
-        val marker = "BackupNote_${System.currentTimeMillis()}"
-
-        val noteId = dao.insertNote(NoteEntity(content = marker))
-        val redactedMemId = dao.insertMemoryChunk(
-            MemoryChunkEntity(
-                uuid = "redacted-${System.currentTimeMillis()}",
-                type = "FACT",
-                content = "TopSecretRedacted",
-                embedding = ByteArray(0),
-                privacyRedacted = true
-            )
-        )
-
-        val (encrypted, stats) = manager.exportEncrypted("StrongMatePass!1", includePrivacyRedacted = false)
-        assertTrue(stats.notes >= 1)
-
-        // Ensure wrong passphrase fails BEFORE touching DB
-        var failedWrongPass = false
+        val isolated = Room.inMemoryDatabaseBuilder(ctx, MateTasksStore::class.java).build()
         try {
-            manager.restoreEncrypted(encrypted, "BadPassword!")
-        } catch (_: SecurityException) {
-            failedWrongPass = true
-        }
-        assertTrue(failedWrongPass)
-        assertTrue(dao.allNotes().any { it.content == marker })
-
-        // Delete marker note, restore snapshot, verify marker returns & redacted memory was excluded
-        dao.deleteNote(noteId)
-        assertFalse(dao.allNotes().any { it.content == marker })
-
-        val restored = manager.restoreEncrypted(encrypted, "StrongMatePass!1")
-        assertTrue(restored.notes >= 1)
-        assertTrue(dao.allNotes().any { it.content == marker })
-        assertFalse(dao.allMemoryChunks().any { it.content == "TopSecretRedacted" })
-
-        dao.deleteMemoryChunk(redactedMemId)
+            val dao = isolated.tasks()
+            val manager = BrainBackupManager(app, isolated) {}
+            val noteId = dao.insertNote(NoteEntity(content = "Backup fixture"))
+            dao.insertMemoryChunk(MemoryChunkEntity(uuid = "redacted-fixture", type = "FACT", content = "Redacted fixture",
+                embedding = ByteArray(0), privacyRedacted = true))
+            dao.insertBannedPerson(BannedPersonEntity(kind = "PHONE", displayName = "Fixture", identifier = "+15550100", normalizedKey = "+15550100"))
+            val (encrypted, stats) = manager.exportEncrypted("StrongMatePass!1", includePrivacyRedacted = false)
+            assertEquals(1, stats.notes)
+            assertEquals(0, stats.memories)
+            assertTrue(runCatching { manager.previewEncrypted(encrypted, "BadPassword!") }.exceptionOrNull() is SecurityException)
+            assertEquals("Backup fixture", dao.allNotes().single().content)
+            dao.deleteNote(noteId)
+            val preview = manager.previewEncrypted(encrypted, "StrongMatePass!1")
+            assertEquals(0, preview.existing("notes"))
+            assertEquals(1, preview.incoming("notes"))
+            assertTrue(dao.allNotes().isEmpty())
+            assertTrue(runCatching { manager.restore(preview, setOf(BrainBackupGroup.GUARD), emptySet()) }.isFailure)
+            assertTrue(dao.allBannedPeople().single().enabled)
+            val restored = manager.restore(preview, setOf(BrainBackupGroup.NOTES, BrainBackupGroup.GUARD), setOf(BrainBackupGroup.GUARD))
+            assertEquals(1, restored.stats.notes)
+            assertEquals("Backup fixture", dao.allNotes().single().content)
+            assertFalse(dao.allBannedPeople().single().enabled)
+            assertTrue(dao.allMemoryChunks().single().privacyRedacted)
+        } finally { isolated.close() }
     }
 }

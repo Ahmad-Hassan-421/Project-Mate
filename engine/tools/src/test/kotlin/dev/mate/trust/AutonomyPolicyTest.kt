@@ -107,7 +107,7 @@ class AutonomyPolicyTest {
         val pausedReject = engine.submitAndRun(rejectGraph, ctx)
         assertEquals(DagGraphStatus.AWAITING_APPROVAL, pausedReject.status)
         val rejected = engine.resumeGraph("ap-no", ctx, rejectedNodeIds = setOf("gate"))
-        assertEquals(DagGraphStatus.FAILED, rejected.status)
+        assertEquals(DagGraphStatus.CANCELLED, rejected.status)
         assertEquals(1, sentCount)
     }
 }

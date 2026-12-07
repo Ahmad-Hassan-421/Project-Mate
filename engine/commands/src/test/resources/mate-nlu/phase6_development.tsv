@@ -1,0 +1,21 @@
+instruction	expected
+Bro, zara torch on krdo.	DeviceControl:flashlight_on:
+ذرا ٹارچ بند کر دو۔	DeviceControl:flashlight_off:
+Mera phone kitna charge hai?	Facts:BATTERY
+میرے فون کی بیٹری کتنی ہے؟	Facts:BATTERY
+Bro, pehle calculator kholo, phir home screen par wapas ajao.	Compound:Open:calculator|Home
+پہلے Calculator کھولو، پھر ہوم اسکرین پر واپس جاؤ	Compound:Open:Calculator|Home
+I need you to remind me about my assignment after twenty minutes.	Reminder:add:my assignment:after twenty minutes
+Mujhe my assignment in five minutes yaad dila do	Reminder:add:my assignment:in five minutes
+After five minutes, pehle Calculator kholo, phir home screen par wapas ajao	ScheduledChain:300000:Open:Calculator|Home
+Pehle Calculator kholo, phir home screen par wapas ajao after five minutes	ScheduledChain:300000:Open:Calculator|Home
+Pehle calculator kholo, phir forecast something unknown	Clarify
+Open Calendar after zero minutes	Clarify
+Can you do that again after five minutes?	Clarify
+Call her	Clarify
+Open that app	Clarify
+Type my Urdu example kholo	Type:my Urdu example kholo:false:
+Message Asha saying pehle camera kholo, phir send the notes after five minutes!	Communicate:Message:Asha:pehle camera kholo, phir send the notes after five minutes!:
+Nickname Calculator as hisaab	Alias:app:hisaab:Calculator
+Open Calculator then scroll sideways	Clarify
+If it rains, open Calculator	Clarify

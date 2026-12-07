@@ -24,9 +24,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import dev.mate.commands.AgentCommand
 import dev.mate.commands.AgentParser
+import dev.mate.commands.ExecutionOutcome
 import dev.mate.proactive.MissionStatus
 import dev.mate.proactive.TriggerType
 import dev.mate.tools.RiskTier
+import dev.mate.tools.ScheduledExecutionMode
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
@@ -50,12 +52,53 @@ internal fun MissionsScreen(
     val routines by dao.observeRoutines().collectAsState(emptyList())
     val commitments by dao.observeCommitments().collectAsState(emptyList())
     val suggestions by app.missions.suggestions.collectAsState()
+    val graphs by dao.observeGraphs().collectAsState(emptyList())
+    val approvals by dao.observeApprovals().collectAsState(emptyList())
+    val preferenceRevision by app.preferences.revision.collectAsState()
+    val privacy = remember(preferenceRevision) { app.preferences.privacyMode }
     val scope = rememberCoroutineScope()
 
     var section by remember { mutableStateOf(0) } // 0 = Schedule & Automations, 1 = Standing Missions, 2 = Commitments & Routines
     var input by remember { mutableStateOf("") }
     var selectedTime by remember { mutableStateOf("") }
     var feedback by remember { mutableStateOf("") }
+    var executionMode by remember { mutableStateOf(ScheduledExecutionMode.RUN_QUIETLY) }
+    var deadlineMinutes by remember { mutableStateOf<Int?>(null) }
+    var editing by remember { mutableStateOf<ScheduledChainEntity?>(null) }
+    var removing by remember { mutableStateOf<ScheduledChainEntity?>(null) }
+    var expanded by remember { mutableStateOf<Long?>(null) }
+    var removeReminder by remember { mutableStateOf<ReminderEntity?>(null) }
+    var dataChange by remember { mutableStateOf<DataChange?>(null) }
+
+    dataChange?.let { change ->
+        ConfirmDataChange(change.title, change.description, change.actionLabel, onDismiss = { dataChange = null }, onConfirm = {
+            dataChange = null
+            scope.launch { change.perform() }
+        })
+    }
+
+    editing?.let { ScheduledMissionEditDialog(app, it) { editing = null } }
+    removing?.let { chain ->
+        val delete = chain.status !in ScheduledMissionEditor.cancellable
+        ConfirmDataChange(
+            if (delete) "Delete saved mission?" else "Cancel scheduled mission?",
+            if (delete) "Remove this saved mission from the schedule list. Activity and dispatch records are retained."
+            else "Stop future execution and expire any pending approvals. Existing results are retained.",
+            if (delete) "Delete mission" else "Cancel mission",
+            onDismiss = { removing = null },
+            onConfirm = {
+                removing = null
+                scope.launch { feedback = ScheduledMissionEditor(app).remove(chain, delete).body }
+            }
+        )
+    }
+    removeReminder?.let { reminder ->
+        ConfirmDataChange("Delete reminder?", "Remove this reminder and its alarm from Mate.", "Delete reminder",
+            onDismiss = { removeReminder = null }, onConfirm = {
+                removeReminder = null
+                scope.launch { dao.deleteReminder(reminder.id); ReminderScheduler.cancel(context, reminder.id) }
+            })
+    }
 
     var missionTitle by remember { mutableStateOf("") }
     var missionGoal by remember { mutableStateOf("") }
@@ -90,19 +133,19 @@ internal fun MissionsScreen(
         scope.launch {
             when (parsed) {
                 is AgentCommand.ScheduledBatch -> {
-                    val res = TasksExecutor(app).handleScheduledBatch(parsed)
+                    val res = TasksExecutor(app).handleScheduledBatch(parsed, executionMode = executionMode, deadlineMinutes = deadlineMinutes)
                     feedback = res.body
-                    if (res.completed) { input = ""; selectedTime = "" }
+                    if (res.outcome == ExecutionOutcome.SCHEDULED) { input = ""; selectedTime = "" }
                 }
                 is AgentCommand.ScheduledChain -> {
-                    val res = TasksExecutor(app).handleScheduledChain(parsed)
+                    val res = TasksExecutor(app).handleScheduledChain(parsed, executionMode = executionMode, deadlineMinutes = deadlineMinutes)
                     feedback = res.body
-                    if (res.completed) { input = ""; selectedTime = "" }
+                    if (res.outcome == ExecutionOutcome.SCHEDULED) { input = ""; selectedTime = "" }
                 }
                 is AgentCommand.Reminder -> {
                     val res = TasksExecutor(app).handleReminder(parsed)
                     feedback = res.body
-                    if (res.completed) { input = ""; selectedTime = "" }
+                    if (res.completed || res.outcome == ExecutionOutcome.SCHEDULED) { input = ""; selectedTime = "" }
                 }
                 is AgentCommand.Clarify -> feedback = parsed.question
                 else -> {
@@ -113,9 +156,9 @@ internal fun MissionsScreen(
                         if (tSpec.isNotBlank()) {
                             val res = TasksExecutor(app).handleReminder(AgentCommand.Reminder("add", rawText, tSpec))
                             feedback = res.body
-                            if (res.completed) { input = ""; selectedTime = "" }
+                            if (res.completed || res.outcome == ExecutionOutcome.SCHEDULED) { input = ""; selectedTime = "" }
                         } else {
-                            feedback = "Include a time (e.g. ‘at 3:00 pm’ or ‘in 5 minutes’) or tap a time chip below."
+                            feedback = "Include a time (for example, 'at 3:00 PM' or 'in 15 minutes') or choose a quick time below."
                         }
                     }
                 }
@@ -123,36 +166,24 @@ internal fun MissionsScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(
-                "Automations (${chains.size + reminders.size})",
-                "Missions (${missions.count { it.status == "ACTIVE" }})",
-                "Commitments & Routines (${commitments.count { it.status == "OPEN" } + routines.size})"
-            ).forEachIndexed { idx, label ->
-                FilterChip(
-                    selected = section == idx,
-                    onClick = { section = idx },
-                    label = { Text(label) },
-                    modifier = Modifier.testTag("missions_tab_$idx")
-                )
-            }
-        }
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        DotSegmentedBar(
+            labels = listOf("Automations", "Missions", "Commitments"),
+            selectedIndex = section,
+            onSelect = { section = it },
+            tagPrefix = "missions_tab"
+        )
 
         if (!controlsReady || !exactAlarmsReady) {
-            Card(
-                Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
-            ) {
+            DotSurfaceCard(borderColor = MateAmber.copy(alpha = 0.28f), containerColor = MateSurfaceHigh) {
                 Row(
-                    Modifier.padding(12.dp),
+                    Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        if (!controlsReady) "Enable Mate Accessibility so scheduled WhatsApp/app tasks can run."
-                        else "Allow exact alarms so schedules fire on the exact minute.",
+                        if (!controlsReady) "Enable Mate Accessibility so scheduled app actions can run."
+                        else "Allow exact alarms so Android triggers scheduled tasks on time.",
                         Modifier.weight(1f),
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -167,14 +198,15 @@ internal fun MissionsScreen(
         }
 
         when (section) {
-            0 -> {
-                Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Schedule a Command or Reminder", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+            0 -> LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item("schedule_form") {
+                    DotSurfaceCard {
+                        Text("Schedule a Command or Reminder", style = MaterialTheme.typography.titleMedium, color = MateCyan)
                         OutlinedTextField(
                             value = input,
                             onValueChange = { input = it.take(300) },
-                            label = { Text("e.g. Open WhatsApp and message Mama hello at 3:00 pm") },
+                            label = { Text("Command or reminder") },
+                            placeholder = { Text("Send daily summary or remind me at 3:00 PM") },
                             modifier = Modifier.fillMaxWidth().testTag("schedule_input"),
                             maxLines = 3
                         )
@@ -208,6 +240,34 @@ internal fun MissionsScreen(
                                 label = { Text(if (selectedTime.startsWith("at ")) selectedTime else "Pick time") }
                             )
                         }
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ScheduledExecutionMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = executionMode == mode,
+                                    onClick = { executionMode = mode },
+                                    label = { Text(mode.label) }
+                                )
+                            }
+                        }
+                        Text(
+                            if (executionMode == ScheduledExecutionMode.RUN_QUIETLY)
+                                "Screen actions wait for you to choose Run now."
+                            else "Mate may open apps when the screen is unlocked and Android permits it.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text("Execution deadline", style = MaterialTheme.typography.labelMedium)
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(null to "Default", 5 to "+5 min", 15 to "+15 min", 30 to "+30 min", 60 to "+60 min").forEach { (minutes, label) ->
+                                FilterChip(
+                                    selected = deadlineMinutes == minutes,
+                                    onClick = { deadlineMinutes = minutes },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+                        if (deadlineMinutes == null) {
+                            Text("Outgoing messages expire 15 minutes after their scheduled time.", style = MaterialTheme.typography.bodySmall)
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = { submitSchedule() },
@@ -221,35 +281,66 @@ internal fun MissionsScreen(
                         if (feedback.isNotBlank()) Text(feedback, style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (chains.isNotEmpty() || reminders.isNotEmpty()) {
+                    item("schedule_list_header") {
+                        Text(
+                            "Scheduled (${chains.size}) · Reminders (${reminders.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MateCyan
+                        )
+                    }
+                } else {
+                    item("schedule_empty") {
+                        DotSurfaceCard {
+                            Text("No scheduled automations yet", style = MaterialTheme.typography.titleSmall)
+                            Text("Add a command or reminder above with a time chip to run actions on schedule.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
                     items(chains, key = { "chain_${it.id}" }) { chain ->
-                        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        DotSurfaceCard {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(chain.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                                    Text(chain.status, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                    Text(if (privacy) "Scheduled mission" else chain.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                                    val status = if (chain.status == "Completed") "Previously marked complete" else chain.status
+                                    Text(status, style = MaterialTheme.typography.labelMedium, color = MateCyan)
                                 }
-                                Text("Runs ${ReminderScheduler.formatTrigger(chain.triggerAtMs)}", style = MaterialTheme.typography.bodySmall)
-                                if (chain.lastOutput.isNotBlank()) Text(chain.lastOutput, style = MaterialTheme.typography.bodySmall)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (chain.status in setOf("Scheduled", "Pending unlock", "Pending controls")) {
+                                val mode = ScheduledExecutionMode.entries.firstOrNull { it.name == chain.executionMode }
+                                    ?: ScheduledExecutionMode.RUN_QUIETLY
+                                Text("${ReminderScheduler.formatTrigger(chain.triggerAtMs)} · ${mode.label}", style = MaterialTheme.typography.bodySmall)
+                                val deadline = remember(chain) { ScheduledPayload.deadline(chain) }
+                                if (deadline > 0L) {
+                                    Text("Expires ${ReminderScheduler.formatTrigger(deadline)}", style = MaterialTheme.typography.bodySmall)
+                                }
+                                if (!privacy && chain.lastOutput.isNotBlank()) Text(chain.lastOutput, style = MaterialTheme.typography.bodySmall)
+                                val graph = graphs.firstOrNull { it.scheduledChainId == chain.id }
+                                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (chain.status in setOf("Scheduled", "Pending unlock", "Pending controls",
+                                            "Waiting for foreground access", "Waiting for network")) {
                                         TextButton(onClick = { onRunChain(chain) }) { Text("Run now") }
                                     }
-                                    if (chain.status != "Running") {
-                                        TextButton(onClick = {
-                                            ReminderScheduler.cancelChain(context, chain.id)
-                                            scope.launch { dao.deleteChain(chain.id) }
-                                        }) { Text(if (chain.status == "Scheduled") "Cancel" else "Delete") }
+                                    if (chain.status in ScheduledMissionEditor.editable) TextButton(onClick = { editing = chain }) { Text("Edit") }
+                                    if (graph != null) TextButton(onClick = { expanded = if (expanded == chain.id) null else chain.id }) { Text("Details") }
+                                    if (chain.status != ExecutionOutcome.RUNNING.label) {
+                                        TextButton(onClick = { removing = chain }) { Text(if (chain.status in ScheduledMissionEditor.cancellable) "Cancel" else "Delete") }
                                     }
                                 }
-                            }
+                                if (graph != null && expanded == chain.id) ScheduledMissionDetails(app, graph, privacy)
+                                if (graph != null) approvals.filter { it.graphId == graph.graphId && it.status == "PENDING" }.forEach { request ->
+                                    InlineApprovalCard(
+                                        request = request,
+                                        onApproveOnce = { scope.launch { app.autonomy.resolveApproval(request.id, "ONCE") } },
+                                        onAlwaysAllow = { scope.launch { app.autonomy.resolveApproval(request.id, "RULE") } },
+                                        onReject = { scope.launch { app.autonomy.resolveApproval(request.id, "REJECT") } },
+                                        privacy = privacy
+                                    )
+                                }
                         }
                     }
                     items(reminders, key = { "rem_${it.id}" }) { rem ->
-                        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        DotSurfaceCard {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
-                                    Text(rem.title, style = MaterialTheme.typography.titleSmall)
+                                    Text(if (privacy) "Reminder" else rem.title, style = MaterialTheme.typography.titleSmall)
                                     Text(
                                         (if (rem.triggerAtMs > 0L) ReminderScheduler.formatTrigger(rem.triggerAtMs) else "No timer") +
                                             if (rem.completed) " · Done" else "",
@@ -262,21 +353,30 @@ internal fun MissionsScreen(
                                         scope.launch { dao.setReminderCompleted(rem.id, true) }
                                     }) { Text("Done") }
                                 }
-                                TextButton(onClick = {
-                                    ReminderScheduler.cancel(context, rem.id)
-                                    scope.launch { dao.deleteReminder(rem.id) }
-                                }) { Text("Delete") }
+                                TextButton(onClick = { removeReminder = rem }) { Text("Delete") }
                             }
                         }
                     }
-                }
             }
             1 -> {
-                Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("New Standing Mission", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-                        OutlinedTextField(missionTitle, { missionTitle = it.take(80) }, label = { Text("Mission title") }, modifier = Modifier.fillMaxWidth().testTag("mission_title_input"), singleLine = true)
-                        OutlinedTextField(missionGoal, { missionGoal = it.take(180) }, label = { Text("Goal / Nudge text") }, modifier = Modifier.fillMaxWidth().testTag("mission_goal_input"), singleLine = true)
+                DotSurfaceCard {
+                        Text("New Standing Mission", style = MaterialTheme.typography.titleMedium, color = MateCyan)
+                        OutlinedTextField(
+                            value = missionTitle,
+                            onValueChange = { missionTitle = it.take(80) },
+                            label = { Text("Mission title") },
+                            placeholder = { Text("Low battery power alert") },
+                            modifier = Modifier.fillMaxWidth().testTag("mission_title_input"),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = missionGoal,
+                            onValueChange = { missionGoal = it.take(180) },
+                            label = { Text("Action or prompt") },
+                            placeholder = { Text("Remind me to enable power saving mode below 20%") },
+                            modifier = Modifier.fillMaxWidth().testTag("mission_goal_input"),
+                            singleLine = true
+                        )
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(
                                 TriggerType.BATTERY_THRESHOLD to "Battery",
@@ -295,9 +395,17 @@ internal fun MissionsScreen(
                                 }, label = { Text(label) })
                             }
                         }
-                        OutlinedTextField(missionRule, { missionRule = it.take(120) }, label = { Text("Condition rule") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                        OutlinedTextField(
+                            value = missionRule,
+                            onValueChange = { missionRule = it.take(120) },
+                            label = { Text("Trigger condition") },
+                            placeholder = { Text("battery <= 20") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
+                        )
                         Button(
                             enabled = missionTitle.isNotBlank() && missionGoal.isNotBlank(),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.testTag("mission_create_btn"),
                             onClick = {
                                 val t = missionTitle.trim(); val g = missionGoal.trim(); val r = missionRule.trim(); val tr = missionTrigger
@@ -307,72 +415,83 @@ internal fun MissionsScreen(
                                 }
                             }
                         ) { Text("Create Mission") }
-                    }
                 }
-                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(suggestions, key = { "sug_${it.id}" }) { sug ->
                         ProactiveSuggestionCard(sug) {
                             scope.launch { app.missions.acceptSuggestion(sug) }
                         }
                     }
                     if (missions.isEmpty() && suggestions.isEmpty()) item {
-                        Text("No standing missions yet. Create one above to run background triggers automatically.")
+                        DotSurfaceCard {
+                            Text("No standing missions configured", style = MaterialTheme.typography.titleSmall)
+                            Text("Create a background rule above to monitor battery, incoming messages, or commitments automatically.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
                     items(missions, key = { "mis_${it.id}" }) { m ->
-                        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        DotSurfaceCard {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(m.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                                    Text(m.status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                    Text(if (privacy) "Standing mission" else m.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                                    Text(m.status, style = MaterialTheme.typography.labelSmall, color = MateCyan)
                                 }
-                                Text("${m.goalPrompt} · rule: ${m.conditionRule.ifBlank { "always" }}", style = MaterialTheme.typography.bodySmall)
+                                if (!privacy) Text("${m.goalPrompt} · rule: ${m.conditionRule.ifBlank { "always" }}", style = MaterialTheme.typography.bodySmall)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     val isPaused = m.status == MissionStatus.PAUSED.name
                                     TextButton(onClick = {
                                         val next = if (isPaused) MissionStatus.ACTIVE.name else MissionStatus.PAUSED.name
                                         scope.launch { dao.updateMissionStatus(m.id, next, System.currentTimeMillis()) }
                                     }) { Text(if (isPaused) "Resume" else "Pause") }
-                                    TextButton(onClick = { scope.launch { dao.deleteMission(m.id) } }) { Text("Delete") }
+                                    TextButton(onClick = { dataChange = DataChange("Delete standing mission?",
+                                        "Remove this standing mission and stop evaluating its trigger.", "Delete mission") { dao.deleteMission(m.id) } }) { Text("Delete") }
                                 }
-                            }
                         }
                     }
                 }
             }
             else -> {
-                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item { Text("Open Commitments", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }
-                    if (commitments.isEmpty()) item { Text("No commitments tracked yet.") }
+                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    item { Text("Open Commitments (${commitments.count { it.status == "OPEN" }})", style = MaterialTheme.typography.titleSmall, color = MateCyan) }
+                    if (commitments.isEmpty()) item {
+                        DotSurfaceCard {
+                            Text("No active commitments", style = MaterialTheme.typography.titleSmall)
+                            Text("Mate detects follow-ups and promises from your conversations and incoming messages.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                     items(commitments, key = { "com_${it.id}" }) { c ->
-                        Card(Modifier.fillMaxWidth()) {
-                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        DotSurfaceCard {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
-                                    Text(c.title, style = MaterialTheme.typography.titleSmall)
+                                    Text(if (privacy) "Commitment" else c.title, style = MaterialTheme.typography.titleSmall)
                                     val due = if (c.dueAt > 0L) " · Due ${ReminderScheduler.formatTrigger(c.dueAt)}" else ""
                                     Text("${c.status}$due", style = MaterialTheme.typography.bodySmall)
                                 }
                                 if (c.status == "OPEN") {
                                     TextButton(onClick = { scope.launch { dao.updateCommitmentStatus(c.id, "DONE", System.currentTimeMillis()) } }) { Text("Done") }
                                 }
-                                TextButton(onClick = { scope.launch { dao.deleteCommitment(c.id) } }) { Text("Delete") }
+                                TextButton(onClick = { dataChange = DataChange("Delete commitment?",
+                                    "Remove this saved commitment.", "Delete commitment") { dao.deleteCommitment(c.id) } }) { Text("Delete") }
                             }
                         }
                     }
                     item {
-                        Spacer(Modifier.height(6.dp))
-                        Text("Reusable Routines", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.height(4.dp))
+                        Text("Reusable Routines (${routines.size})", style = MaterialTheme.typography.titleSmall, color = MateCyan)
                     }
-                    if (routines.isEmpty()) item { Text("No routines yet. Say “Create routine morning as check battery and today's date”.") }
+                    if (routines.isEmpty()) item {
+                        DotSurfaceCard {
+                            Text("No saved routines yet", style = MaterialTheme.typography.titleSmall)
+                            Text("Create multi-step routines from Pulse, e.g. \"Create routine morning brief as check battery and read notifications\".", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                     items(routines, key = { "rou_${it.id}" }) { r ->
-                        Card(Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(r.name, style = MaterialTheme.typography.titleSmall)
-                                Text(r.stepsRaw.replace("\n", " → "), style = MaterialTheme.typography.bodySmall)
-                                Row {
-                                    Button(onClick = { onRunRoutine(r.name) }) { Text("Run") }
-                                    TextButton(onClick = { scope.launch { dao.deleteRoutine(r.id) } }) { Text("Delete") }
+                        DotSurfaceCard {
+                                Text(if (privacy) "Saved routine" else r.name, style = MaterialTheme.typography.titleSmall)
+                                if (!privacy) Text(r.stepsRaw.replace("\n", " → "), style = MaterialTheme.typography.bodySmall)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(enabled = !privacy, onClick = { onRunRoutine(r.name) }, shape = RoundedCornerShape(10.dp)) { Text("Run") }
+                                    TextButton(onClick = { dataChange = DataChange("Delete routine?",
+                                        "Remove this saved routine definition.", "Delete routine") { dao.deleteRoutine(r.id) } }) { Text("Delete") }
                                 }
-                            }
                         }
                     }
                 }

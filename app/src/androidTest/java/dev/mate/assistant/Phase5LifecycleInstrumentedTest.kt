@@ -36,7 +36,7 @@ class Phase5LifecycleInstrumentedTest {
         })
 
         try {
-            // 1. REJECT path marks DAG FAILED cleanly
+            // Rejecting the pending approval cancels the graph.
             val rejectGraphId = "p5-rej-${UUID.randomUUID()}"
             val rejectGraph = DagGraphSpec(
                 graphId = rejectGraphId,
@@ -58,7 +58,7 @@ class Phase5LifecycleInstrumentedTest {
             )
             val (rejReply, rejDag) = app.autonomy.resolveApprovalAndAwaitDag(rejApproval.id, "REJECT", awaitDag = true)
             assertFalse(rejReply.completed)
-            assertEquals(DagGraphStatus.FAILED, rejDag?.status)
+            assertEquals(DagGraphStatus.CANCELLED, rejDag?.status)
 
             // 2. RULE ("Always Allow") creates scoped trust rule & completes DAG
             val ruleGraphId = "p5-rule-${UUID.randomUUID()}"
@@ -88,7 +88,8 @@ class Phase5LifecycleInstrumentedTest {
             assertNotNull(savedRule)
             savedRule?.let { dao.deleteTrustRule(it.id) }
 
-            // 3. BootRecoveryCoordinator recovers RUNNING graphs -> PAUSED_UNLOCK safely
+            // Rearming alarms in a live process must never recover active executions.
+            app.schedulerRecovery.await()
             val interruptedId = "p5-boot-${UUID.randomUUID()}"
             dao.insertGraph(
                 TaskGraphEntity(
@@ -105,7 +106,7 @@ class Phase5LifecycleInstrumentedTest {
             val summary = BootRecoveryCoordinator.recover(app)
             assertTrue(summary.userUnlocked)
             val recoveredGraph = dao.findGraph(interruptedId)
-            assertEquals(DagGraphStatus.PAUSED_UNLOCK.name, recoveredGraph?.status)
+            assertEquals(DagGraphStatus.RUNNING.name, recoveredGraph?.status)
 
             // 4. SystemGuardHealth evaluates without throwing & builds fix intents
             val health = SystemGuardHealth.evaluate(ctx)

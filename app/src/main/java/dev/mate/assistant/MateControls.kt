@@ -21,17 +21,22 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import dev.mate.commands.PhoneAction
+import dev.mate.commands.ExecutionOutcome
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
+import java.lang.ref.WeakReference
 import java.util.ArrayDeque
 import kotlin.coroutines.resume
 
 class MateControls : AccessibilityService() {
     companion object {
-        var active: MateControls? = null
-            private set
+        @Volatile private var activeService: WeakReference<MateControls>? = null
+        val active: MateControls? get() = activeService?.get()
     }
-    private data class Request(val id: String, val action: PhoneAction, val expires: Long)
+    private data class Request(
+        val id: String, val action: PhoneAction, val expires: Long,
+        val workflowId: String?, val workflowNodeId: String?
+    )
     private var pending: Request? = null
     private var dialog: AlertDialog? = null
     private var revision = 0L
@@ -43,12 +48,12 @@ class MateControls : AccessibilityService() {
     internal val explorer by lazy { ScreenExplorerController(this) }
     private var scanJob: Job? = null
     private var bannedCheckAt = 0L
-    @Volatile private var lastUserAppPackage: String? = null
     private var executionView: android.view.View? = null
     private var unlockReceiver: BroadcastReceiver? = null
     private var confirmation: kotlinx.coroutines.CancellableContinuation<Boolean>? = null
     private var confirmDialog: AlertDialog? = null
-    private val reader by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private val lazyReader = lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private val reader by lazyReader
     internal val assistantPanel by lazy { AssistantPanel(this) }
     internal val contextualTasks by lazy { ContextualTasks(this) }
     private val panelThread = java.util.UUID.randomUUID().toString()
@@ -56,14 +61,14 @@ class MateControls : AccessibilityService() {
         val app = application as MateApp
         scope.launch {
             val reply = app.orchestrator.run(this@MateControls, panelThread, command)
-            app.speak(reply)
+            app.speak(reply, conversationThread = panelThread)
         }
     }
     private val button = object : AccessibilityButtonController.AccessibilityButtonCallback() {
         override fun onClicked(controller: AccessibilityButtonController) { review() }
     }
     override fun onServiceConnected() {
-        active = this
+        activeService = WeakReference(this)
         scope.launch {
             (application as MateApp).diagnostics.transcript.collect { transcript ->
                 runCatching { assistantPanel.showTranscript(transcript) }
@@ -103,7 +108,6 @@ class MateControls : AccessibilityService() {
         val now = SystemClock.elapsedRealtime()
         val isCallOverlayPkg = pkg in setOf("com.whatsapp", "com.whatsapp.w4b", "com.android.dialer", "com.google.android.dialer", "com.android.incallui", "com.android.server.telecom")
         if (pkg.isNotBlank() && pkg != packageName && pkg != "com.android.systemui" && !isCallOverlayPkg && event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            lastUserAppPackage = pkg
             if (ReminderScheduler.hasWaitingChains && getSystemService(KeyguardManager::class.java)?.isDeviceLocked == false) {
                 scope.launch { ReminderScheduler.resumeDueChains(application as MateApp) }
             }
@@ -138,96 +142,62 @@ class MateControls : AccessibilityService() {
         }
     }
 
-    private suspend fun checkBannedWhatsAppCallOverlay(eventPkg: String) {
+    internal suspend fun checkBannedWhatsAppCallOverlay(eventPkg: String) {
+        if (eventPkg !in setOf("com.whatsapp", "com.whatsapp.w4b")) return
         val app = application as MateApp
-        val allWindows = windows.orEmpty()
-        val callRoots = allWindows.filter { w ->
-            val p = w.root?.packageName?.toString().orEmpty()
-            p == "com.whatsapp" || p == "com.whatsapp.w4b" || (eventPkg == "com.android.systemui" && p == "com.android.systemui")
-        }.mapNotNull { it.root }
-        if (callRoots.isEmpty()) return
-
-        for (root in callRoots) {
-            val allNodes = nodes(root).filter { it.isVisibleToUser }
-            val texts = allNodes.mapNotNull { it.text?.toString()?.trim()?.takeIf(String::isNotBlank) } +
-                allNodes.mapNotNull { it.contentDescription?.toString()?.trim()?.takeIf(String::isNotBlank) }
-            val hasIncomingCue = texts.any {
-                it.contains("incoming voice call", true) ||
-                    it.contains("incoming video call", true) ||
-                    it.contains("whatsapp voice call", true) ||
-                    it.contains("whatsapp video call", true)
-            }
-            if (!hasIncomingCue) continue
-            val declineNode = allNodes.firstOrNull { n ->
-                val label = "${n.text} ${n.contentDescription}".trim()
-                (label.equals("Decline", true) || label.equals("Reject", true) ||
-                    label.equals("Dismiss", true) || label.equals("Ignore", true)) &&
-                    ScreenElementResolver.actionable(n) != null
-            }?.let(ScreenElementResolver::actionable) ?: continue
-
-            val manager = BannedPeopleManager(app)
-            var matched: BannedPersonEntity? = null
-            for (candidate in texts) {
-                matched = manager.findBannedWhatsApp(candidate)
-                if (matched != null) break
-            }
-            if (matched != null && matched.autoAnswer && BannedCallResponder.shouldHandleCallEvent("wa:${matched.id}")) {
-                BannedCallResponder.suppressVibrationTemporarily(app)
-                val fullScreenWhatsApp = root.packageName?.toString()?.startsWith("com.whatsapp") == true
-                if (declineNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    val listener = MateNotificationListener.active
-                    val replied = listener?.let {
-                        BannedCallResponder.tryReplyViaWhatsAppNotification(it, matched, BannedPeopleManager.WHATSAPP_MUTED_PHRASE)
-                    } == true
-                    app.tasksStore.tasks().insertBannedCallRecord(
-                        BannedCallRecordEntity(
-                            source = "WhatsApp",
-                            personLabel = matched.displayName,
-                            identifier = matched.identifier,
-                            actionTaken = if (replied) "Declined WhatsApp call silently · Replied “Your call was muted, try again later”" else "Declined WhatsApp call silently in background"
-                        )
-                    )
-                    if (fullScreenWhatsApp) {
-                        delay(200)
-                        restorePreviousUserApp()
-                    }
-                    return
-                }
-            }
-        }
+        if (!app.preferences.quietGuardEnabled(QuietGuardControl.WHATSAPP)) return
+        val listener = MateNotificationListener.active ?: return
+        val root = rootInActiveWindow ?: return
+        if (root.packageName?.toString() != eventPkg || !allowed(root)) return
+        val visible = nodes(root).filter { it.isVisibleToUser }
+        fun labels(node: AccessibilityNodeInfo) = listOfNotNull(node.text?.toString(), node.contentDescription?.toString())
+        val texts = visible.flatMap(::labels).distinct()
+        if (texts.none { it.trim().lowercase(java.util.Locale.ROOT) in MateNotificationListener.incomingCallLabels }) return
+        val review = listener.whatsappCallForScreen(eventPkg, texts) ?: return
+        val decline = visible.mapNotNull { node ->
+            if (labels(node).any { it.trim().lowercase(java.util.Locale.ROOT) in setOf("decline", "reject") })
+                ScreenElementResolver.actionable(node) else null
+        }.distinct().singleOrNull() ?: return
+        val latestRoot = rootInActiveWindow ?: return
+        if (latestRoot.windowId != root.windowId || latestRoot.packageName?.toString() != eventPkg ||
+            !allowed(latestRoot) || listener.whatsappCallForScreen(
+                eventPkg, nodes(latestRoot).filter { it.isVisibleToUser }.flatMap(::labels).distinct()
+            ) != review || !listener.claimWhatsAppScreenCall(review)) return
+        val requested = decline.refresh() && decline.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        val audio = if (requested) BannedCallResponder.suppressVibrationTemporarily(app) else null
+        val notice = requested && BannedCallResponder.tryReplyViaWhatsAppNotification(listener, review.person)
+        val outcome = if (requested) "Incoming caller matched. Decline requested through screen controls. Outcome unverified."
+            else "Incoming caller matched. Screen decline unavailable."
+        BannedCallResponder.record(app, "WhatsApp", review.person,
+            listOfNotNull(outcome, audio, "WhatsApp notice requested.".takeIf { notice }).joinToString(" "))
     }
 
     internal fun captureForegroundAppBeforeSchedule(): String? {
         val current = currentPackage().orEmpty()
-        val candidate = if (current.isNotBlank() && current != packageName && current != "com.android.systemui") current else lastUserAppPackage
-        return candidate?.takeIf { it.isNotBlank() && it != packageName && it != "com.android.systemui" }
+        return current.takeIf { it.isNotBlank() && it != packageName && scheduledForegroundAvailable() }
     }
 
-    internal fun returnToPreviousApp(targetPkg: String?) {
-        if (targetPkg == null || targetPkg.contains("launcher", ignoreCase = true)) {
-            performGlobalAction(GLOBAL_ACTION_HOME)
-            return
-        }
-        val launchIntent = packageManager.getLaunchIntentForPackage(targetPkg)
-        if (launchIntent != null) {
-            runCatching {
-                startActivity(launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
-            }.onFailure { performGlobalAction(GLOBAL_ACTION_HOME) }
-        } else {
-            performGlobalAction(GLOBAL_ACTION_HOME)
-        }
+    internal fun scheduledForegroundAvailable(): Boolean {
+        if (getSystemService(android.os.PowerManager::class.java)?.isInteractive != true) return false
+        val audio = getSystemService(android.media.AudioManager::class.java)
+        if (audio?.mode in setOf(android.media.AudioManager.MODE_IN_CALL, android.media.AudioManager.MODE_IN_COMMUNICATION)) return false
+        val root = rootInActiveWindow ?: return false
+        return root.packageName?.toString() == packageName || allowed(root)
     }
 
-    private fun restorePreviousUserApp() {
-        val target = lastUserAppPackage
-        val launchIntent = target?.takeIf { !it.contains("launcher", ignoreCase = true) }?.let { packageManager.getLaunchIntentForPackage(it) }
-        if (launchIntent != null) {
-            runCatching {
-                startActivity(launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
-            }.onFailure { performGlobalAction(GLOBAL_ACTION_BACK) }
-        } else {
-            performGlobalAction(GLOBAL_ACTION_BACK)
+    internal suspend fun returnToPreviousApp(targetPkg: String, openedByMission: Set<String>): String? {
+        val current = currentPackage() ?: return null
+        if (current == targetPkg || current !in openedByMission || !scheduledForegroundAvailable()) return null
+        val launch = packageManager.getLaunchIntentForPackage(targetPkg) ?: return null
+        val requested = runCatching {
+            startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+        }.isSuccess
+        if (!requested) return null
+        repeat(5) {
+            delay(100)
+            if (currentPackage() == targetPkg) return "The previous app is visible again."
         }
+        return "Mate requested restoration of the previous app. Its visibility could not be verified."
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -240,7 +210,7 @@ class MateControls : AccessibilityService() {
     override fun onDestroy() {
         pending?.let { request ->
             pending = null
-            (application as MateApp).saveFinalResult(request.id, "Screen controls disconnected.", false)
+            completeReview(request, "Screen controls disconnected.", ExecutionOutcome.CANCELLED)
         }
         confirmation?.cancel()
         confirmDialog?.dismiss()
@@ -248,34 +218,38 @@ class MateControls : AccessibilityService() {
         showExecution(null)
         assistantPanel.destroy()
         explorer.destroy()
-        active = null
+        if (active === this) activeService = null
         (application as MateApp).orchestrator.cancel()
         dialog?.dismiss()
         accessibilityButtonController.unregisterAccessibilityButtonCallback(button)
         unlockReceiver?.let { rec -> runCatching { unregisterReceiver(rec) } }
         unlockReceiver = null
-        reader.close()
+        if (lazyReader.isInitialized()) reader.close()
         scope.cancel()
         super.onDestroy()
     }
     internal fun clearPendingReview() {
-        pending?.let { finish(it, "Screen review cancelled.") }
+        pending?.let { finish(it, "Screen review cancelled.", ExecutionOutcome.CANCELLED) }
         confirmation?.cancel()
     }
 
-    fun stage(id: String, action: PhoneAction) {
-        pending?.let { finish(it, "Replaced by another screen command.") }
-        val request = Request(id, action, SystemClock.elapsedRealtime() + 90000)
+    fun stage(id: String, action: PhoneAction, workflowId: String? = null, workflowNodeId: String? = null) {
+        pending?.let { finish(it, "Replaced by another screen command.", ExecutionOutcome.CANCELLED) }
+        val request = Request(id, action, SystemClock.elapsedRealtime() + 90000, workflowId, workflowNodeId)
         pending = request
-        scope.launch { delay(90000); if (pending == request) finish(request, "Screen command expired.") }
+        scope.launch { delay(90000); if (pending == request) finish(request, "Screen command expired.", ExecutionOutcome.EXPIRED) }
     }
-    private fun finish(r: Request, message: String, ok: Boolean = false) {
+    private fun finish(r: Request, message: String, outcome: ExecutionOutcome = ExecutionOutcome.FAILED) {
         if (pending != r) return
         pending = null
         dialog?.dismiss()
         dialog = null
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-        (application as MateApp).saveFinalResult(r.id, message, ok)
+        completeReview(r, message, outcome)
+    }
+
+    private fun completeReview(request: Request, message: String, outcome: ExecutionOutcome) {
+        (application as MateApp).saveFinalResult(request.id, message, outcome, request.workflowId, request.workflowNodeId)
     }
     internal fun allowed(root: AccessibilityNodeInfo): Boolean {
         val pkg = root.packageName?.toString() ?: return false
@@ -408,7 +382,7 @@ class MateControls : AccessibilityService() {
         val confirm = AlertDialog.Builder(this)
             .setTitle(r.action.label.replaceFirstChar { it.uppercase() })
             .setMessage("Run this action once in $pkg? Mate can inspect this screen locally to find the target.")
-            .setNegativeButton("Cancel") { _, _ -> finish(r, "Cancelled.") }
+            .setNegativeButton("Cancel") { _, _ -> finish(r, "Cancelled.", ExecutionOutcome.CANCELLED) }
             .setPositiveButton("Run") { _, _ ->
                 scope.launch {
                     delay(350)
@@ -419,7 +393,7 @@ class MateControls : AccessibilityService() {
                         finish(r, "The target screen changed. Ask again.")
                     else execute(r, fresh)
                 }
-            }.setOnCancelListener { finish(r, "Cancelled.") }.create()
+            }.setOnCancelListener { finish(r, "Cancelled.", ExecutionOutcome.CANCELLED) }.create()
         confirm.window?.setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
         dialog = confirm
         confirm.show()
@@ -437,7 +411,8 @@ class MateControls : AccessibilityService() {
                 val node = generateSequence(matches.single()) { it.parent }.firstOrNull { it.isClickable && it.isEnabled }
                 if (node != null) {
                     val accepted = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    return finish(r, if (accepted) "Click dispatched." else "App declined the click.", accepted)
+                    return if (accepted) finish(r, "Click dispatched.", ExecutionOutcome.DISPATCH_UNVERIFIED)
+                    else finish(r, "App declined the click.")
                 }
             }
             if (Build.VERSION.SDK_INT >= 34) visualClick(r, root)
@@ -447,7 +422,7 @@ class MateControls : AccessibilityService() {
         if (action.verb == "scroll" && action.target in listOf("up","down")) {
             val direction = if (action.target == "down") AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
             val candidate = items.firstOrNull { it.isScrollable && it.actionList.any { a -> a.id == direction } }
-            if (candidate?.performAction(direction) == true) return finish(r, "Scroll dispatched.", true)
+            if (candidate?.performAction(direction) == true) return finish(r, "Scroll dispatched.", ExecutionOutcome.DISPATCH_UNVERIFIED)
         }
         val area = Rect().also(root::getBoundsInScreen)
         if (area.isEmpty) return finish(r, "Target bounds unavailable.")
@@ -538,8 +513,8 @@ class MateControls : AccessibilityService() {
     private fun gesture(r: Request, path: Path, duration: Long) {
         val description = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, duration)).build()
         if (!dispatchGesture(description, object : GestureResultCallback() {
-                override fun onCompleted(g: GestureDescription) { finish(r, "Gesture delivered to the app.", true) }
-                override fun onCancelled(g: GestureDescription) { finish(r, "Android cancelled the gesture.") }
+                override fun onCompleted(g: GestureDescription) { finish(r, "Android dispatched the gesture.", ExecutionOutcome.DISPATCH_UNVERIFIED) }
+                override fun onCancelled(g: GestureDescription) { finish(r, "Android cancelled the gesture.", ExecutionOutcome.CANCELLED) }
             }, null)) finish(r, "Android declined the gesture.")
     }
 }

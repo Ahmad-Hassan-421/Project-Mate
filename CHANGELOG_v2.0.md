@@ -1,4 +1,18 @@
-# Changelog — Mate Agent `v2.0.1` (Build 31)
+# Mate Agent changelog
+
+## 2.1.0 (build 32)
+
+- Workflow and schedule results distinguish verified completion, dispatch, review, permission waits, expiry and uncertainty. Durable claims and stable workflow IDs prevent replay after interruptions.
+- Scheduled missions support execution modes, deadlines, foreground consent, safe editing and recovery after unlock.
+- Quiet Guard uses verified contact identities and records observed call outcomes. Optional audio changes and automated notices have independent settings.
+- English, Urdu and Roman Urdu commands share a local-first interpreter. Opt-in Gemini Brain can propose structured commands for local confirmation. Provider controls include encrypted key storage, model selection, usage limits and request cancellation.
+- Voice adds a five-second command start default, adjustable clarification and wake acknowledgment. Pulse and Mind share searchable history with scoped data controls.
+- Brain Backup adds an authenticated, bounded v2 format, selective restore previews and disabled restore defaults for trust and Quiet Guard. Room migrates to v8.
+- Optional embedding checks defer memory probes until a table is available. Background consolidation waits for adequate battery and storage. Bundled offline voice assets remain available.
+
+See the [verification report](docs/FINAL_VERIFICATION_REPORT.md) for the debug APK and device test status.
+
+## 2.0.1 (build 31)
 
 ## Stabilization, Real-Device Hardening & Intelligence Upgrades (from `v2.0.0` Build 30)
 

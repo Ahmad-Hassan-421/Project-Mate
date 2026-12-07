@@ -36,15 +36,15 @@ object CommunicationPolicy {
         val appPrefix = explicitApp.matchEntire(input)
         val body = appPrefix?.groupValues?.get(2) ?: input
         if (body.matches(pattern("^send (?:a )?(?:whats ?app )?message[.!?]*$")))
-            return AgentCommand.Clarify("Who should receive the message, and what should it say?")
+            return AgentCommand.Clarify("Who should receive the message, and what should it say?", setOf("recipient", "message"))
         val match = messageTo.matchEntire(body) ?: message.matchEntire(body) ?: namedMessage.matchEntire(body) ?: shortMessage.matchEntire(body)
         if (match != null) {
             val recipient = match.groupValues[1].trim()
             val payload = match.groupValues[2].trim()
             if (recipient.equals("him", true) || recipient.equals("her", true) || recipient.equals("them", true))
-                return AgentCommand.Clarify("Who should receive the message?")
+                return AgentCommand.Clarify("Who should receive the message?", setOf("recipient"))
             if (payload.equals("saying", true) || payload.equals("a message", true))
-                return AgentCommand.Clarify("What exact message should I send?")
+                return AgentCommand.Clarify("What exact message should I send?", setOf("message"))
             val literal = when {
                 payload.startsWith('"') && payload.endsWith('"') && payload.length >= 2 -> payload.substring(1, payload.lastIndex)
                 payload.startsWith('“') && payload.endsWith('”') -> payload.substring(1, payload.lastIndex)

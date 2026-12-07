@@ -25,7 +25,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 
 @Composable
-fun VoiceInput(enabled: Boolean, compact: Boolean = false, onCommand: (String) -> Unit) {
+fun VoiceInput(enabled: Boolean, compact: Boolean = false, thread: String = "", onCommand: (String) -> Unit) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val latest by rememberUpdatedState(onCommand)
@@ -36,17 +36,24 @@ fun VoiceInput(enabled: Boolean, compact: Boolean = false, onCommand: (String) -
     val session = remember { VoiceSession(context) }
     val ownerJob = remember { SupervisorJob() }
     val offline = remember { QuietWakeListener(app, CoroutineScope(ownerJob + Dispatchers.Main.immediate)) }
-    fun stop() { session.stop(); offline.stop(); listening = false; status = "" }
+    val scope = rememberCoroutineScope()
+    var openingJob by remember { mutableStateOf<Job?>(null) }
+    val speaking by app.speaker.speaking.collectAsState()
+    fun stop() {
+        openingJob?.cancel()
+        openingJob = null
+        session.stop()
+        offline.stop()
+        listening = false
+        status = ""
+    }
     fun listen() {
-        listening = true
-        heard = ""
-        status = "Opening microphone…"
-        app.orchestrator.cancel()
-        val timeout = app.preferences.commandStartMs
+        val clarification = app.orchestrator.awaitingVoiceClarification(thread)
+        val timeout = app.preferences.voiceStartWindow(clarification)
         var readyAt: Long? = null
         val ready = {
             if (readyAt == null) readyAt = android.os.SystemClock.elapsedRealtime()
-            status = "Ready. Say your command."
+            status = if (clarification) "Waiting for your clarification" else "Ready. Say your command."
         }
         val failure: (String, Int) -> Unit = { reason, _ -> listening = false; status = reason; app.diagnostics.fail(reason) }
         val result: (String) -> Unit = { phrase ->
@@ -59,17 +66,27 @@ fun VoiceInput(enabled: Boolean, compact: Boolean = false, onCommand: (String) -
         val partial: (String) -> Unit = { heard = if (app.preferences.privacyMode) "" else "Hearing “$it”" }
         fun startOffline(remaining: Long = timeout) = offline.start(CaptureMode.Command, ready, { text, _ -> result(text) }, failure,
             remaining, app.preferences.silenceMs, partial, app.diagnostics::note)
-        if (app.preferences.recognizer != "local" && Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
-            session.start(result, { reason, code ->
-                val elapsed = readyAt?.let { android.os.SystemClock.elapsedRealtime() - it } ?: 0L
-                val remaining = timeout - elapsed
-                if (code == 9 || remaining <= 350) failure(reason, code) else startOffline(remaining)
-            }, ready, { status = "Processing speech…" }, timeoutMs = timeout, partial = partial)
-        } else startOffline()
+        stop()
+        app.speaker.stop()
+        listening = true
+        heard = ""
+        status = "Opening microphone…"
+        openingJob = scope.launch {
+            delay(app.speaker.remainingPlaybackTail())
+            if (app.speaker.speaking.value) { stop(); return@launch }
+            if (app.preferences.recognizer != "local" && Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
+                session.start(result, { reason, code ->
+                    val elapsed = readyAt?.let { android.os.SystemClock.elapsedRealtime() - it } ?: 0L
+                    val remaining = timeout - elapsed
+                    if (code == 9 || remaining <= 350) failure(reason, code) else startOffline(remaining)
+                }, ready, { status = "Processing speech…" }, timeoutMs = timeout, partial = partial)
+            } else startOffline()
+        }
     }
     LaunchedEffect(enabled) { if (!enabled) stop() }
+    LaunchedEffect(speaking) { if (speaking && listening) stop() }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted && owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) listen()
+        if (granted && enabled && !BroVoiceService.enabled.value && owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) listen()
         else status = "Microphone unavailable. You can type your command."
     }
     DisposableEffect(owner) {
@@ -204,7 +221,7 @@ internal class VoiceSession(private val context: Context) {
                         timing.speech()
                         deadlineTask?.let(handler::removeCallbacks)
                         speechStarted()
-                        // Separate bounded utterance watchdog; the ten-second start window never truncates speech.
+                        // A separate watchdog bounds an utterance after speech starts.
                         handler.postDelayed({ if(token==generation) fail("Speech recognition did not finish.",5) },120000)
                     }
                     override fun onEndOfSpeech() { if(current()) processing() }

@@ -1,6 +1,7 @@
 package dev.mate.assistant
 
 import android.content.Context
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
@@ -39,10 +40,7 @@ internal class MemoryEngine(private val app: MateApp) {
                 File(app.filesDir, "models/embedder")
             )
         },
-        ramHeadroomChecker = {
-            val snap = app.resources.snapshot()
-            !snap.lowMemory && snap.availRamMb >= 380L
-        },
+        ramHeadroomChecker = { app.resources.hasMemoryHeadroom(380L) },
         fallback = hybridFallback
     )
 
@@ -90,10 +88,16 @@ internal class MemoryEngine(private val app: MateApp) {
     fun scheduleBackgroundConsolidation() {
         runCatching {
             val request = PeriodicWorkRequestBuilder<MemoryConsolidationWorker>(12, TimeUnit.HOURS)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiresBatteryNotLow(true)
+                        .setRequiresStorageNotLow(true)
+                        .build()
+                )
                 .build()
             WorkManager.getInstance(app).enqueueUniquePeriodicWork(
                 "mate_memory_consolidator",
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 request
             )
         }

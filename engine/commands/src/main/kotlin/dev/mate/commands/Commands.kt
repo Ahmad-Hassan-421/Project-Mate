@@ -43,7 +43,17 @@ fun alternateSpokenFact(hypotheses: List<String>): String? = hypotheses
     .singleOrNull()?.first
 
 data class Battery(val percent: Int, val charging: Boolean?)
-data class Reply(val body: String, val completed: Boolean = true, val dispatched: Boolean = false)
+data class Reply(
+    val body: String,
+    val outcome: ExecutionOutcome,
+    val messageEvidence: MessageEvidence? = null
+) {
+    constructor(body: String, completed: Boolean = true, dispatched: Boolean = false) :
+        this(body, ExecutionOutcome.fromLegacy(completed, dispatched))
+
+    val completed get() = outcome.verified
+    val dispatched get() = outcome.dispatched
+}
 
 fun answer(command: Command, clock: Clock, locale: Locale, battery: () -> Battery?): Reply {
     val now = ZonedDateTime.now(clock)

@@ -1,7 +1,6 @@
 package dev.mate.assistant
 
 import android.Manifest
-import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.RemoteInput
@@ -15,8 +14,11 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.telephony.SmsManager
+import android.telephony.PhoneNumberUtils
+import android.telephony.TelephonyManager
 import dev.mate.commands.AgentCommand
 import dev.mate.commands.CommunicationPolicy
+import dev.mate.commands.QuietGuardIdentity
 import dev.mate.commands.Reply
 import dev.mate.tools.JsonCodec
 import kotlinx.coroutines.*
@@ -27,9 +29,7 @@ internal object CallPermissionHelper {
     val requiredPhonePermissions: Array<String>
         get() = buildList {
             add(Manifest.permission.READ_PHONE_STATE)
-            add(Manifest.permission.ANSWER_PHONE_CALLS)
             add(Manifest.permission.READ_CALL_LOG)
-            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }.toTypedArray()
 
     fun hasPhonePermissions(context: Context): Boolean = requiredPhonePermissions.all { perm ->
@@ -40,7 +40,7 @@ internal object CallPermissionHelper {
         context.checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
 
     fun hasCallScreeningRole(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < 29) return true
+        if (Build.VERSION.SDK_INT < 29) return false
         val rm = context.getSystemService(RoleManager::class.java) ?: return false
         return rm.isRoleHeld(RoleManager.ROLE_CALL_SCREENING)
     }
@@ -60,85 +60,83 @@ internal class BannedPeopleManager(private val app: MateApp) {
 
     companion object {
         const val BAN_PHRASE = "You were banned, try again later"
-        const val WHATSAPP_MUTED_PHRASE = "Your call was muted, try again later"
+        const val WHATSAPP_NOTICE = "I’m unavailable right now. Please try again later."
 
-        fun normalizePhoneKey(raw: String): String = CommunicationPolicy.normalizePhoneKey(raw)
-
-        fun normalizeWhatsAppKey(raw: String): String = CommunicationPolicy.normalizeWhatsAppKey(raw)
     }
 
-    suspend fun findBannedPhone(incomingNumber: String?): BannedPersonEntity? {
-        if (incomingNumber.isNullOrBlank()) return null
-        val key = normalizePhoneKey(incomingNumber)
-        val nameKey = CommunicationPolicy.recipientKey(incomingNumber)
-        if (key.length < 4 && nameKey.isBlank()) return null
-        return dao.allBannedPeople().firstOrNull {
-            it.kind == "PHONE" && (
-                (key.length >= 4 && (it.normalizedKey == key ||
-                    (it.normalizedKey.length >= 7 && key.endsWith(it.normalizedKey)) ||
-                    (key.length >= 7 && it.normalizedKey.endsWith(key)))) ||
-                    (nameKey.isNotBlank() && CommunicationPolicy.recipientKey(it.displayName) == nameKey)
-                )
+    internal fun exactPhoneKey(raw: String?): String? {
+        val dialable = QuietGuardIdentity.dialable(raw.orEmpty()) ?: return null
+        val telecom = app.getSystemService(TelephonyManager::class.java)
+        val country = runCatching { telecom?.simCountryIso.orEmpty() }.getOrDefault("").uppercase(Locale.ROOT)
+        val normalized = if (country.length == 2) PhoneNumberUtils.formatNumberToE164(dialable, country) else null
+        return normalized ?: dialable
+    }
+
+    suspend fun findBannedPhone(incomingNumber: String?): BannedPersonEntity? = QuietGuardIdentity.byNumber(
+        exactPhoneKey(incomingNumber), dao.allBannedPeople().filter { it.enabled && it.kind == "PHONE" }
+    ) { exactPhoneKey(it.identifier) }
+
+    suspend fun findBannedWhatsApp(senderOrNumber: String?, observedNumber: String? = null): BannedPersonEntity? {
+        if (senderOrNumber.isNullOrBlank() && observedNumber.isNullOrBlank()) return null
+        val entries = dao.allBannedPeople().filter { it.enabled && it.kind == "WHATSAPP" }
+        val exactNumber = exactPhoneKey(observedNumber ?: senderOrNumber)
+        if (!observedNumber.isNullOrBlank() || exactNumber != null) {
+            return QuietGuardIdentity.byNumber(exactNumber, entries) { exactPhoneKey(it.identifier) }
         }
-    }
-
-    suspend fun findBannedWhatsApp(senderOrNumber: String?): BannedPersonEntity? {
-        if (senderOrNumber.isNullOrBlank()) return null
-        val nameKey = CommunicationPolicy.recipientKey(senderOrNumber)
-        val phoneKey = normalizePhoneKey(senderOrNumber)
-        return dao.allBannedPeople().firstOrNull { person ->
-            if (person.kind != "WHATSAPP") return@firstOrNull false
-            val savedNameKey = CommunicationPolicy.recipientKey(person.displayName)
-            val savedIdDigits = normalizePhoneKey(person.identifier)
-            (nameKey.isNotBlank() && (person.normalizedKey == nameKey || savedNameKey == nameKey ||
-                (savedNameKey.length >= 3 && nameKey.contains(savedNameKey)))) ||
-                (phoneKey.length >= 7 && (person.normalizedKey == phoneKey || savedIdDigits == phoneKey))
+        val label = senderOrNumber.orEmpty()
+        val normalizedLabel = CommunicationPolicy.recipientKey(label)
+        if (entries.none { CommunicationPolicy.recipientKey(it.displayName) == normalizedLabel }) return null
+        val contacts = ContactPickerRepository.loadWhatsAppContacts(app)
+        if (contacts.size >= 400) return null
+        val matches = contacts.filter { CommunicationPolicy.recipientKey(it.displayName) == normalizedLabel }
+        val contactNumbers = matches.mapNotNull { exactPhoneKey(it.phoneNumber) }.toSet()
+        if (matches.size != 1) return null
+        return QuietGuardIdentity.byVerifiedLabel(label, entries, contactNumbers, BannedPersonEntity::displayName) {
+            exactPhoneKey(it.identifier)
         }
     }
 
     suspend fun addPerson(kind: String, displayName: String, identifier: String): Result<BannedPersonEntity> {
         val upperKind = kind.uppercase(Locale.ROOT)
+        if (upperKind !in setOf("PHONE", "WHATSAPP")) return Result.failure(IllegalArgumentException("Choose Phone or WhatsApp."))
         var cleanId = identifier.trim()
         if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("Enter a name or phone number."))
         var resolvedName = displayName.trim().ifBlank { cleanId }
 
         if (ContactPickerRepository.hasContactsPermission(app)) {
-            if (upperKind == "PHONE" && normalizePhoneKey(cleanId).length < 4) {
+            if (upperKind == "PHONE" && exactPhoneKey(cleanId) == null) {
                 val contacts = ContactPickerRepository.loadPhoneContacts(app)
-                val match = CommunicationPolicy.matchingRecipients(cleanId, contacts.map { it.displayName })
+                val match = CommunicationPolicy.exactRecipients(cleanId, contacts.map { it.displayName })
                     .singleOrNull()?.let(contacts::get)
                 if (match != null) {
                     resolvedName = match.displayName
                     cleanId = match.phoneNumber
                 }
-            } else if (upperKind == "WHATSAPP" && normalizePhoneKey(cleanId).length < 4) {
+            } else if (upperKind == "WHATSAPP" && exactPhoneKey(cleanId) == null) {
                 val contacts = ContactPickerRepository.loadWhatsAppContacts(app)
-                val match = CommunicationPolicy.matchingRecipients(cleanId, contacts.map { it.displayName })
+                val matches = CommunicationPolicy.exactRecipients(cleanId, contacts.map { it.displayName })
+                if (matches.size > 1) return Result.failure(IllegalArgumentException("Choose the exact WhatsApp contact from the list."))
+                val match = matches
                     .singleOrNull()?.let(contacts::get)
                 if (match != null) {
                     resolvedName = match.displayName
                     if (match.phoneNumber.isNotBlank()) cleanId = match.phoneNumber
                 }
             } else if (resolvedName == cleanId && cleanId.any(Char::isDigit)) {
-                val digits = normalizePhoneKey(cleanId)
+                val digits = exactPhoneKey(cleanId)
                 val contact = ContactPickerRepository.loadPhoneContacts(app)
-                    .firstOrNull { normalizePhoneKey(it.phoneNumber) == digits }
+                    .singleOrNull { digits != null && exactPhoneKey(it.phoneNumber) == digits }
                 if (contact != null) resolvedName = contact.displayName
             }
         }
 
         val norm = if (upperKind == "PHONE") {
-            val k = normalizePhoneKey(cleanId)
-            if (k.length < 4) return Result.failure(IllegalArgumentException("Enter a valid phone number or select a contact."))
-            k
+            exactPhoneKey(cleanId) ?: return Result.failure(IllegalArgumentException("Enter a full phone number or select the exact contact."))
         } else {
-            val k = normalizeWhatsAppKey(cleanId)
-            if (k.isBlank()) return Result.failure(IllegalArgumentException("Enter a WhatsApp name or number."))
-            k
+            exactPhoneKey(cleanId) ?: return Result.failure(IllegalArgumentException("Choose a WhatsApp contact or enter their full number."))
         }
         val existing = dao.allBannedPeople().firstOrNull {
-            it.kind == upperKind && (it.normalizedKey == norm ||
-                CommunicationPolicy.recipientKey(it.displayName) == CommunicationPolicy.recipientKey(resolvedName))
+            it.kind == upperKind && exactPhoneKey(it.identifier) == norm
         }
         if (existing != null) return Result.success(existing)
         val entity = BannedPersonEntity(
@@ -177,7 +175,10 @@ internal class BannedPeopleManager(private val app: MateApp) {
                         "kind" to existing.kind,
                         "displayName" to existing.displayName,
                         "identifier" to existing.identifier,
-                        "normalizedKey" to existing.normalizedKey
+                        "normalizedKey" to existing.normalizedKey,
+                        "muteMessages" to existing.muteMessages,
+                        "autoAnswer" to existing.autoAnswer,
+                        "enabled" to existing.enabled
                     )
                 )
             )
@@ -232,17 +233,15 @@ internal class BannedPeopleManager(private val app: MateApp) {
             }
             "remove" -> {
                 val rawTarget = command.target.trim()
-                val key = rawTarget.lowercase(Locale.ROOT)
-                val phoneDigits = normalizePhoneKey(rawTarget)
+                val key = CommunicationPolicy.recipientKey(rawTarget)
+                val phoneKey = exactPhoneKey(rawTarget)
                 val scoped = dao.allBannedPeople().filter { command.kind == "all" || it.kind.equals(command.kind, true) }
-                val exactOrContains = scoped.filter {
-                    it.displayName.equals(key, true) ||
-                        it.identifier.equals(rawTarget, true) ||
-                        (phoneDigits.length >= 7 && (it.normalizedKey == phoneDigits || normalizePhoneKey(it.identifier) == phoneDigits))
+                val matches = scoped.filter {
+                    if (phoneKey != null) exactPhoneKey(it.identifier) == phoneKey
+                    else CommunicationPolicy.recipientKey(it.displayName) == key
                 }
-                val matches = exactOrContains.ifEmpty {
-                    val idx = CommunicationPolicy.matchingRecipients(rawTarget, scoped.map { it.displayName })
-                    idx.map(scoped::get)
+                if (matches.size > 1 && (command.kind != "all" || matches.map { exactPhoneKey(it.identifier) }.distinct().size != 1)) {
+                    return Reply("More than one entry matches. Choose the exact number.", false)
                 }
                 if (matches.isEmpty()) return Reply("No matching banned entry found for “$rawTarget”.", false)
                 matches.forEach { removePerson(it.id) }
@@ -254,146 +253,145 @@ internal class BannedPeopleManager(private val app: MateApp) {
     }
 }
 
-/**
- * Handles silent background call rejection follow-ups (SMS or active-notification RemoteInput)
- * with zero local TTS audio playback and zero foreground UI pop-ups.
- */
+/** Records the actions Android accepted and manages optional follow-up notices. */
 internal object BannedCallResponder {
     private const val REPLY_COOLDOWN_MS = 60_000L
     private const val CALL_EVENT_COOLDOWN_MS = 4_000L
     private val lastReplyAt = ConcurrentHashMap<String, Long>()
     private val lastEventAt = ConcurrentHashMap<String, Long>()
     private val silenceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var silenceRestoreJob: Job? = null
-    @Volatile private var suppressUntilMs = 0L
-    private var savedRingerMode: Int? = null
-    private var savedListenerFilter: Int? = null
-    private var savedPolicyFilter: Int? = null
+    private var restoreJob: Job? = null
 
-    /**
-     * Temporarily suppresses ringer, notification, and call vibration while rejecting a banned call
-     * (including trailing missed-call alerts), then restores the exact prior device mode.
-     */
-    fun suppressVibrationTemporarily(app: MateApp, durationMs: Long = 3200L) {
+    private fun reserve(history: ConcurrentHashMap<String, Long>, key: String, interval: Long): Boolean {
         val now = SystemClock.elapsedRealtime()
-        suppressUntilMs = maxOf(suppressUntilMs, now + durationMs)
+        if (history.size >= 256) history.entries.removeIf { now - it.value >= interval }
+        var claimed = false
+        history.compute(key) { _, prior ->
+            if (prior == null || now - prior >= interval) {
+                claimed = true
+                now
+            } else prior
+        }
+        return claimed
+    }
+
+    fun shouldHandleCallEvent(key: String): Boolean = reserve(lastEventAt, key, CALL_EVENT_COOLDOWN_MS)
+    fun releaseCallEvent(key: String) { lastEventAt.remove(key) }
+
+    suspend fun record(app: MateApp, source: String, person: BannedPersonEntity, outcome: String) {
+        if (!app.preferences.quietGuardEnabled(QuietGuardControl.RECORDS) || app.preferences.privacyMode) return
+        app.tasksStore.tasks().insertBannedCallRecord(BannedCallRecordEntity(
+            source = source, personLabel = person.displayName, identifier = person.identifier, actionTaken = outcome
+        ))
+    }
+
+    fun suppressVibrationTemporarily(app: MateApp, durationMs: Long = 3200L): String? {
+        if (!CallPermissionHelper.hasNotificationPolicyAccess(app)) return null
+        val ringer = app.preferences.quietGuardEnabled(QuietGuardControl.RINGER)
+        val dnd = app.preferences.quietGuardEnabled(QuietGuardControl.DND)
+        if (!ringer && !dnd) return null
+        val lease = app.getSharedPreferences("quiet_guard_audio", Context.MODE_PRIVATE)
         val audio = app.getSystemService(AudioManager::class.java)
-        val nm = app.getSystemService(NotificationManager::class.java)
-        val listener = MateNotificationListener.active
-
-        if (silenceRestoreJob?.isActive != true) {
-            if (nm?.isNotificationPolicyAccessGranted == true) {
-                savedRingerMode = runCatching { audio?.ringerMode }.getOrNull()
-                savedPolicyFilter = runCatching { nm.currentInterruptionFilter }.getOrNull()
-            } else {
-                savedRingerMode = null
-                savedPolicyFilter = null
-            }
-            savedListenerFilter = listener?.let { runCatching { it.currentInterruptionFilter }.getOrNull() }
-        }
-
-        if (nm?.isNotificationPolicyAccessGranted == true) {
-            runCatching { audio?.ringerMode = AudioManager.RINGER_MODE_SILENT }
-            runCatching { nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_NONE) }
-        }
-        listener?.applyTemporarySilence(enable = true, restoreFilter = savedListenerFilter)
-
-        if (silenceRestoreJob?.isActive == true) return
-        silenceRestoreJob = silenceScope.launch {
-            try {
-                while (SystemClock.elapsedRealtime() < suppressUntilMs) {
-                    val wait = (suppressUntilMs - SystemClock.elapsedRealtime()).coerceAtLeast(100L)
-                    delay(wait)
+        val policy = app.getSystemService(NotificationManager::class.java)
+        val priorRinger = audio?.ringerMode
+        val priorFilter = policy?.currentInterruptionFilter
+        val changeRinger = !lease.contains("ringer") && ringer && priorRinger != null && priorRinger != AudioManager.RINGER_MODE_SILENT
+        val changeDnd = !lease.contains("dnd") && dnd && priorFilter != null &&
+            priorFilter != NotificationManager.INTERRUPTION_FILTER_NONE
+        if (changeRinger || changeDnd) {
+            val edit = lease.edit()
+            if (changeRinger && priorRinger != null) edit.putInt("ringer", priorRinger)
+            if (changeDnd && priorFilter != null) edit.putInt("dnd", priorFilter)
+            if (!edit.commit()) return null
+            if (changeRinger) {
+                runCatching { audio?.ringerMode = AudioManager.RINGER_MODE_SILENT }
+                if (!dnd && priorFilter != null && policy.currentInterruptionFilter != priorFilter) {
+                    runCatching { policy.setInterruptionFilter(priorFilter) }
                 }
-            } finally {
-                val activeListener = MateNotificationListener.active
-                activeListener?.applyTemporarySilence(enable = false, restoreFilter = savedListenerFilter)
-                if (nm?.isNotificationPolicyAccessGranted == true) {
-                    savedPolicyFilter?.let { prev -> runCatching { nm.setInterruptionFilter(prev) } }
-                    savedRingerMode?.let { mode -> runCatching { audio?.ringerMode = mode } }
-                }
-                savedRingerMode = null
-                savedPolicyFilter = null
-                savedListenerFilter = null
             }
+            if (changeDnd) {
+                runCatching { policy?.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_NONE) }
+            }
+        }
+        restoreJob?.cancel()
+        restoreJob = silenceScope.launch {
+            delay(durationMs.coerceAtMost(5000))
+            restoreAudio(app)
+        }
+        return when {
+            changeRinger && audio?.ringerMode == AudioManager.RINGER_MODE_SILENT -> "Device ringer observed silent."
+            changeDnd && policy?.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_NONE -> "Do Not Disturb active."
+            changeRinger || changeDnd -> "Audio change requested. Outcome unverified."
+            else -> null
         }
     }
 
-    fun shouldHandleCallEvent(dedupeKey: String): Boolean {
-        val now = SystemClock.elapsedRealtime()
-        val prev = lastEventAt[dedupeKey] ?: 0L
-        if (now - prev < CALL_EVENT_COOLDOWN_MS) return false
-        lastEventAt[dedupeKey] = now
-        return true
+    fun restoreAudio(app: MateApp) {
+        if (!CallPermissionHelper.hasNotificationPolicyAccess(app)) return
+        val lease = app.getSharedPreferences("quiet_guard_audio", Context.MODE_PRIVATE)
+        val audio = app.getSystemService(AudioManager::class.java)
+        val policy = app.getSystemService(NotificationManager::class.java)
+        val priorRinger = lease.getInt("ringer", -1)
+        val priorFilter = lease.getInt("dnd", -1)
+        // A different current value is a user or system change, so leave it in place.
+        if (policy != null && QuietGuardIdentity.canRestoreAudio(priorFilter, policy.currentInterruptionFilter, NotificationManager.INTERRUPTION_FILTER_NONE)) {
+            runCatching { policy.setInterruptionFilter(priorFilter) }
+        }
+        if (audio != null && QuietGuardIdentity.canRestoreAudio(priorRinger, audio.ringerMode, AudioManager.RINGER_MODE_SILENT)) {
+            runCatching { audio.ringerMode = priorRinger }
+        }
+        lease.edit().remove("ringer").remove("dnd").apply()
     }
 
-    suspend fun sendSmsNotice(app: MateApp, rawNumber: String): Boolean {
-        if (!CallPermissionHelper.hasSmsPermission(app)) return false
-        val dialable = rawNumber.filter { it == '+' || it.isDigit() }
-        if (dialable.count(Char::isDigit) < 7) return false
-        val cooldownKey = "sms:${BannedPeopleManager.normalizePhoneKey(dialable)}"
-        val now = SystemClock.elapsedRealtime()
-        val prev = lastReplyAt[cooldownKey] ?: 0L
-        if (now - prev < REPLY_COOLDOWN_MS) return false
-        lastReplyAt[cooldownKey] = now
-
+    suspend fun sendSmsNotice(app: MateApp, number: String): Boolean {
+        if (!app.preferences.quietGuardEnabled(QuietGuardControl.SMS_NOTICE) || app.preferences.privacyMode ||
+            !CallPermissionHelper.hasSmsPermission(app)) return false
+        val dialable = QuietGuardIdentity.dialable(number) ?: return false
+        val key = BannedPeopleManager(app).exactPhoneKey(dialable) ?: return false
+        if (!reserve(lastReplyAt, "sms:$key", REPLY_COOLDOWN_MS)) return false
         return withContext(Dispatchers.IO) {
+            if (!app.preferences.quietGuardEnabled(QuietGuardControl.SMS_NOTICE) || app.preferences.privacyMode) {
+                return@withContext false
+            }
             runCatching {
-                val manager = if (Build.VERSION.SDK_INT >= 31) {
-                    app.getSystemService(SmsManager::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    SmsManager.getDefault()
-                }
+                val manager = if (Build.VERSION.SDK_INT >= 31) app.getSystemService(SmsManager::class.java)
+                else @Suppress("DEPRECATION") SmsManager.getDefault()
                 manager?.sendTextMessage(dialable, null, BannedPeopleManager.BAN_PHRASE, null, null)
                 manager != null
             }.getOrDefault(false)
         }
     }
 
-    fun tryReplyViaWhatsAppNotification(
-        listener: MateNotificationListener,
-        person: BannedPersonEntity,
-        message: String = BannedPeopleManager.WHATSAPP_MUTED_PHRASE
-    ): Boolean {
-        val cooldownKey = "wa:${person.id}"
-        val now = SystemClock.elapsedRealtime()
-        val prev = lastReplyAt[cooldownKey] ?: 0L
-        if (now - prev < REPLY_COOLDOWN_MS) return false
-
-        val targetKey = CommunicationPolicy.recipientKey(person.displayName)
+    suspend fun tryReplyViaWhatsAppNotification(listener: MateNotificationListener, person: BannedPersonEntity): Boolean {
+        val app = listener.applicationContext as MateApp
+        if (!app.preferences.quietGuardEnabled(QuietGuardControl.WHATSAPP_NOTICE) || app.preferences.privacyMode) return false
+        val manager = BannedPeopleManager(app)
         val notifications = runCatching { listener.activeNotifications.orEmpty().toList() }.getOrDefault(emptyList())
+        val matches = mutableListOf<android.service.notification.StatusBarNotification>()
         for (sbn in notifications) {
-            if (sbn.packageName != "com.whatsapp" && sbn.packageName != "com.whatsapp.w4b") continue
-            val title = sbn.notification.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-            if (title.isBlank()) continue
-            val matches = CommunicationPolicy.matchingRecipients(person.displayName, listOf(title)).isNotEmpty() ||
-                (targetKey.isNotBlank() && CommunicationPolicy.recipientKey(title) == targetKey)
-            if (!matches) continue
-            val replyAction = sbn.notification.actions.orEmpty().firstOrNull { action ->
-                action.remoteInputs?.any { it.allowFreeFormInput } == true
-            } ?: continue
-            val remoteInputs = replyAction.remoteInputs ?: continue
-            val fillIn = Intent()
-            val results = Bundle()
-            remoteInputs.forEach { results.putCharSequence(it.resultKey, message) }
-            RemoteInput.addResultsToIntent(remoteInputs, fillIn, results)
-            val sent = runCatching {
-                if (Build.VERSION.SDK_INT >= 34) {
-                    val opts = ActivityOptions.makeBasic()
-                        .setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
-                        .toBundle()
-                    replyAction.actionIntent.send(listener, 0, fillIn, null, null, null, opts)
-                } else {
-                    replyAction.actionIntent.send(listener, 0, fillIn)
-                }
-                true
-            }.getOrDefault(false)
-            if (sent) {
-                lastReplyAt[cooldownKey] = now
-                return true
+            val notification = sbn.notification
+            if (sbn.packageName !in setOf("com.whatsapp", "com.whatsapp.w4b") ||
+                notification.category != Notification.CATEGORY_MESSAGE || MateNotificationListener.isGroupNotification(notification)) continue
+            val title = notification.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+            if (manager.findBannedWhatsApp(title, MateNotificationListener.exactNotificationNumber(notification))?.id == person.id) {
+                matches += sbn
             }
         }
-        return false
+        val chosen = matches.singleOrNull() ?: return false
+        val action = chosen.notification.actions.orEmpty().singleOrNull {
+            it.remoteInputs?.count { input -> input.allowFreeFormInput } == 1
+        } ?: return false
+        val input = action.remoteInputs?.singleOrNull { it.allowFreeFormInput } ?: return false
+        if (!reserve(lastReplyAt, "wa:${person.id}", REPLY_COOLDOWN_MS)) return false
+        val fillIn = Intent()
+        val results = Bundle().apply { putCharSequence(input.resultKey, BannedPeopleManager.WHATSAPP_NOTICE) }
+        RemoteInput.addResultsToIntent(arrayOf(input), fillIn, results)
+        if (!app.preferences.quietGuardEnabled(QuietGuardControl.WHATSAPP_NOTICE) ||
+            app.preferences.privacyMode || listener.activeNotifications.orEmpty().none {
+                it.key == chosen.key && it.postTime == chosen.postTime
+            }) return false
+        return runCatching {
+            action.actionIntent.send(listener, 0, fillIn)
+        }.isSuccess
     }
 }

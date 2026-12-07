@@ -29,12 +29,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import dev.mate.commands.HistoryPeriod
 import dev.mate.tools.AutonExecutionState
 import kotlinx.coroutines.launch
-import java.time.Instant
-import java.time.LocalDate
-import java.time.ZoneId
 import java.util.UUID
 
 class MainActivity : ComponentActivity() {
@@ -145,14 +141,14 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
         }
     }
     LaunchedEffect(pendingChain) {
-        val cid = pendingChain ?: return@LaunchedEffect
+        if (pendingChain == null) return@LaunchedEffect
         activity.pendingChainId.value = null
-        ReminderScheduler.runChain(app, activity, cid)?.let { app.speak(it.body) }
+        destination = "Missions"
     }
 
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
-    var confirm by remember { mutableStateOf<HistoryPeriod?>(null) }
+    var history by remember { mutableStateOf<HistorySection?>(null) }
     var setup by remember { mutableStateOf(false) }
 
     BackHandler(destination != "Pulse") {
@@ -163,18 +159,12 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
         }
     }
 
-    confirm?.let { period ->
-        val zone = ZoneId.systemDefault()
-        val (start, end) = remember(period) { period.bounds(LocalDate.now(zone), zone) }
-        val range = if (period == HistoryPeriod.ALL) "all dates" else
-            Instant.ofEpochMilli(start).atZone(zone).toLocalDate().toString() + " through " +
-                Instant.ofEpochMilli(end - 1).atZone(zone).toLocalDate()
-        AlertDialog(
-            onDismissRequest = { confirm = null },
-            title = { Text("Delete chat history?") },
-            text = { Text("Remove exchanges and their activity records for $range? This cannot be undone.") },
-            confirmButton = { TextButton(onClick = { model.delete(start, end); confirm = null }) { Text("Delete") } },
-            dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } }
+    history?.let { initial ->
+        HistoryPanel(app, rows, chainsList, initial,
+            onClose = { history = null },
+            onNewChat = { history = null; thread = UUID.randomUUID().toString(); input = ""; destination = "Pulse" },
+            onOpenChat = { chosen -> history = null; thread = chosen; input = ""; destination = "Pulse" },
+            onOpenMissions = { history = null; destination = "Missions" }
         )
     }
     if (setup) AlertDialog(
@@ -197,7 +187,8 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                         label = { Text(if (pendingApprovals.isNotEmpty()) "Pulse (${pendingApprovals.size})" else "Pulse") }
                     )
                     val activeMissions = missionsList.count { it.status == "ACTIVE" } +
-                        chainsList.count { it.status == "Scheduled" || it.status == "Pending unlock" }
+                        chainsList.count { it.status in setOf("Scheduled", "Pending unlock", "Pending controls",
+                            "Waiting for foreground access", "Waiting for network", "Awaiting approval") }
                     NavigationBarItem(
                         selected = destination == "Missions",
                         onClick = { destination = "Missions" },
@@ -257,17 +248,16 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                         Box {
                             IconButton(
                                 onClick = { menu = true },
-                                modifier = Modifier.size(36.dp).semantics { contentDescription = "Delete chat history" }
+                                modifier = Modifier.size(36.dp).semantics { contentDescription = "Pulse actions" }
                             ) {
                                 Text("⋮", style = MaterialTheme.typography.titleLarge)
                             }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                DropdownMenuItem(text = { Text("New chat") }, onClick = { menu = false; thread = UUID.randomUUID().toString(); input = "" })
+                                DropdownMenuItem(text = { Text("History") }, onClick = { menu = false; history = HistorySection.CHATS })
                                 DropdownMenuItem(text = { Text("Generate briefing") }, onClick = {
                                     menu = false
                                     scope.launch { app.missions.generateBriefingIfDue("QUIET_DIGEST") }
                                 })
-                                HistoryPeriod.values().forEach { p -> DropdownMenuItem(text = { Text(p.label) }, onClick = { menu = false; confirm = p }) }
                             }
                         }
                         IconButton(
@@ -302,7 +292,7 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
 
             val execution by app.orchestrator.description.collectAsState()
             val speaking by app.speaker.speaking.collectAsState()
-            if (busy || speaking || app.orchestrator.state.collectAsState().value in listOf(ExecutionState.RUNNING, ExecutionState.WAITING_FOR_RESPONSE)) {
+            if (busy || speaking || app.orchestrator.state.collectAsState().value in listOf(ExecutionState.RUNNING, ExecutionState.REQUESTING_GEMINI, ExecutionState.WAITING_FOR_RESPONSE)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(if (speaking) "Speaking…" else execution, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                     TextButton(onClick = { app.orchestrator.cancel(); app.speaker.stop(); BroVoiceService.active?.respond("Stopped.", false) }) { Text("Stop task") }
@@ -323,9 +313,7 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                     }
                 )
                 "Mind" -> MindHubScreen(
-                    exchanges = rows,
-                    stepsProvider = { model.steps(it) },
-                    onOpenThread = { chosenThread -> thread = chosenThread; input = ""; destination = "Pulse" },
+                    onOpenHistory = { history = it },
                     onOpenSettings = { destination = "Settings" },
                     onOpenFeatures = { destination = "Features" }
                 )
@@ -333,8 +321,9 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                 "Features" -> FeaturesScreen { destination = "Settings" }
                 else -> {
                     val messages = rows.filter { it.threadId == thread }
+                    val pendingGemini by app.orchestrator.pendingGeminiOffer.collectAsState()
                     val list = rememberLazyListState()
-                    LaunchedEffect(messages.size, thread) { if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex) }
+                    LaunchedEffect(messages.size, thread, pendingGemini) { if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex) }
 
                     DagProgressBanner(graphsList)
 
@@ -347,12 +336,23 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                         items(briefings.take(1), key = { "br_${it.id}" }) { brief ->
                             BriefingPulseCard(brief) { scope.launch { dao.dismissBriefing(brief.id) } }
                         }
+                        pendingGemini?.takeIf { it.thread == thread && !app.preferences.privacyMode }?.let { offer ->
+                            item(key = "gem_offer_${offer.expires}") {
+                                GeminiProposalCard(
+                                    offer = offer,
+                                    busy = busy,
+                                    onRun = { model.submit(activity, thread, "Run suggested command") {} },
+                                    onDismiss = { app.orchestrator.dismissGeminiOffer() }
+                                )
+                            }
+                        }
                         items(pendingApprovals, key = { "ap_${it.id}" }) { req ->
                             InlineApprovalCard(
                                 request = req,
                                 onApproveOnce = { scope.launch { app.autonomy.resolveApproval(req.id, "ONCE") } },
                                 onAlwaysAllow = { scope.launch { app.autonomy.resolveApproval(req.id, "RULE") } },
-                                onReject = { scope.launch { app.autonomy.resolveApproval(req.id, "REJECT") } }
+                                onReject = { scope.launch { app.autonomy.resolveApproval(req.id, "REJECT") } },
+                                privacy = app.preferences.privacyMode
                             )
                         }
                         items(suggestions.take(1), key = { "ps_${it.id}" }) { sug ->
@@ -409,7 +409,7 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                                         "25% of 480" to "What is 25% of 480?",
                                         "Flashlight on" to "Turn on flashlight",
                                         "Show notifications" to "Read notifications",
-                                        "Message Mama at 3 pm" to "Open WhatsApp and message Mama hello at 3:00 pm"
+                                        "Remind in 10m" to "Remind me to check project status in 10 minutes"
                                     ).forEach { (label, prompt) ->
                                         Surface(
                                             onClick = { model.submit(activity, thread, prompt) {} },
@@ -431,11 +431,12 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                             }
                         }
                         items(messages, key = { it.requestId }) { row ->
+                            val privateHistory = remember(prefRevision) { app.preferences.privacyMode }
                             AutonPulseCard(
                                 requestId = row.requestId,
-                                question = row.question,
-                                answer = row.answer,
-                                stepsFlow = model.steps(row.requestId)
+                                question = if (privateHistory) row.task else row.question,
+                                answer = if (privateHistory) row.status else row.answer,
+                                stepsFlow = if (privateHistory) kotlinx.coroutines.flow.flowOf(emptyList()) else model.steps(row.requestId)
                             )
                         }
                     }
@@ -472,7 +473,7 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                VoiceInput(!busy && !activation, compact = true) { model.submit(activity, thread, it) {} }
+                                VoiceInput(!busy && !activation, compact = true, thread = thread) { model.submit(activity, thread, it, fromVoice = true) {} }
                                 FilledTonalButton(
                                     onClick = { setup = true },
                                     shape = RoundedCornerShape(50),
@@ -495,6 +496,52 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GeminiProposalCard(
+    offer: ActionOrchestrator.GeminiOffer,
+    busy: Boolean,
+    onRun: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        color = MateSlate,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.32f)),
+        modifier = Modifier.fillMaxWidth().testTag("gemini_proposal_card")
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "GEMINI SUGGESTION · ${offer.review.model.name.replace('_', ' ')}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MateCyan,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Text(
+                offer.review.description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = onRun,
+                    enabled = !busy,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f).testTag("gemini_run_btn")
+                ) { Text("Run Plan", maxLines = 1) }
+                OutlinedButton(
+                    onClick = onDismiss,
+                    enabled = !busy,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("gemini_dismiss_btn")
+                ) { Text("Dismiss", maxLines = 1) }
             }
         }
     }

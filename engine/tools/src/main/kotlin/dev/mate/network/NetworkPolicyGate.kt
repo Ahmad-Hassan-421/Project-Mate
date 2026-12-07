@@ -1,34 +1,34 @@
 package dev.mate.network
 
+import dev.mate.tools.JsonCodec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
-import java.io.IOException
-import java.net.HttpURLConnection
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeout
+import java.net.ConnectException
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
-enum class NetworkMode {
-    OFFLINE_ONLY,
-    LOCAL_LAN_ONLY,
-    ALLOWLISTED_CONNECTORS
-}
+enum class NetworkMode { OFFLINE_ONLY, LOCAL_LAN_ONLY, ALLOWLISTED_CONNECTORS }
 
 class NetworkBlockedException(message: String) : SecurityException(message)
-
-class NetworkBlockedByPrivacyException(
-    message: String = "Outbound network access blocked because Privacy Mode is active."
-) : SecurityException(message)
+class NetworkBlockedByPrivacyException : SecurityException("Privacy Mode blocks connector requests.")
 
 data class NetworkPolicyConfig(
     val mode: NetworkMode = NetworkMode.OFFLINE_ONLY,
     val privacyMode: Boolean = false,
     val allowlistedHosts: Set<String> = emptySet(),
-    val sensitiveTerms: Set<String> = emptySet()
+    val sensitiveTerms: Set<String> = emptySet(),
+    val privatePortsByHost: Map<String, Set<Int>> = emptyMap()
 )
 
 data class NetworkAuditRecord(
@@ -50,430 +50,322 @@ data class HttpRequestSpec(
     val body: String? = null,
     val toolId: String = "unknown",
     val allowSensitivePayload: Boolean = false,
-    val timeoutMs: Int = 12_000
+    val timeoutMs: Int = 12_000,
+    val requiredHttpsHost: String? = null,
+    val maxRequestBytes: Int = 256 * 1024,
+    val maxResponseBytes: Int = 1024 * 1024,
+    val readRetries: Int = 0,
+    val authorizationCheck: (() -> Boolean)? = null
 )
 
-data class HttpResponseSpec(
-    val statusCode: Int,
-    val body: String
-)
+data class HttpResponseSpec(val statusCode: Int, val body: String)
 
 data class AuthorizedRequest(
     val sanitizedBody: String?,
-    val resolvedLanAddress: InetAddress? = null
-)
+    val resolvedAddress: InetAddress,
+    val isLan: Boolean,
+    val sensitiveTerms: Set<String> = emptySet()
+) {
+    val resolvedLanAddress get() = resolvedAddress.takeIf { isLan }
+}
 
-interface HttpTransport {
+fun interface HttpTransport {
     suspend fun send(request: HttpRequestSpec, sanitizedBody: String?): HttpResponseSpec
 }
 
 interface ResolvedHttpTransport : HttpTransport {
-    suspend fun send(request: HttpRequestSpec, sanitizedBody: String?, resolvedLanAddress: InetAddress?): HttpResponseSpec {
-        return send(request, sanitizedBody)
-    }
-}
-
-class UrlConnectionHttpTransport : ResolvedHttpTransport {
     override suspend fun send(request: HttpRequestSpec, sanitizedBody: String?): HttpResponseSpec =
-        send(request, sanitizedBody, null)
+        throw NetworkBlockedException("The transport requires a validated address.")
 
-    override suspend fun send(
+    suspend fun sendResolved(
         request: HttpRequestSpec,
-        sanitizedBody: String?,
-        resolvedLanAddress: InetAddress?
-    ): HttpResponseSpec = withContext(Dispatchers.IO) {
-        val uri = URI.create(request.url)
-        val isHttp = uri.scheme.equals("http", ignoreCase = true)
-        val verifiedLan = resolvedLanAddress?.takeIf { NetworkPolicyGate.isPrivateOrLoopbackAddress(it) }
-        if (isHttp && verifiedLan != null && NetworkPolicyGate.isNumericIpHost(uri.host.orEmpty())) {
-            // Execute directly against the verified RFC1918/loopback address so Android 9+
-            // base-config cleartext restrictions never block private LAN IPv4 servers.
-            return@withContext sendPlainLanHttp(uri, verifiedLan, request, sanitizedBody)
-        }
-
-        try {
-            sendViaUrlConnection(uri, request, sanitizedBody)
-        } catch (ioe: IOException) {
-            if (isHttp && verifiedLan != null &&
-                ioe.message?.contains("CLEARTEXT", ignoreCase = true) == true
-            ) {
-                sendPlainLanHttp(uri, verifiedLan, request, sanitizedBody)
-            } else {
-                throw ioe
-            }
-        }
-    }
-
-    private fun sendViaUrlConnection(
-        uri: URI,
-        request: HttpRequestSpec,
-        sanitizedBody: String?
-    ): HttpResponseSpec {
-        val conn = (uri.toURL().openConnection() as HttpURLConnection).apply {
-            requestMethod = request.method.uppercase(Locale.ROOT)
-            connectTimeout = request.timeoutMs
-            readTimeout = request.timeoutMs
-            doInput = true
-            request.headers.forEach { (k, v) -> setRequestProperty(k, v) }
-            if (sanitizedBody != null) {
-                doOutput = true
-                if (!request.headers.keys.any { it.equals("Content-Type", ignoreCase = true) }) {
-                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                }
-                outputStream.use { it.write(sanitizedBody.toByteArray(Charsets.UTF_8)) }
-            }
-        }
-        return try {
-            val code = conn.responseCode
-            val stream = if (code in 200..399) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            HttpResponseSpec(code, text)
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    internal fun sendPlainLanHttp(
-        uri: URI,
-        address: InetAddress,
-        request: HttpRequestSpec,
-        sanitizedBody: String?
-    ): HttpResponseSpec {
-        require(NetworkPolicyGate.isPrivateOrLoopbackAddress(address)) {
-            "Plaintext HTTP is only permitted to verified RFC1918/loopback addresses."
-        }
-        val port = if (uri.port > 0) uri.port else 80
-        val rawPath = buildString {
-            append(uri.rawPath?.takeIf { it.isNotBlank() } ?: "/")
-            if (!uri.rawQuery.isNullOrBlank()) append('?').append(uri.rawQuery)
-        }
-        val hostHeader = if (uri.port > 0) "${uri.host}:${uri.port}" else uri.host
-        val bodyBytes = sanitizedBody?.toByteArray(Charsets.UTF_8)
-        val method = request.method.uppercase(Locale.ROOT)
-
-        Socket().use { socket ->
-            socket.soTimeout = request.timeoutMs
-            socket.connect(InetSocketAddress(address, port), request.timeoutMs)
-
-            val out = socket.getOutputStream()
-            val headers = buildString {
-                append("$method $rawPath HTTP/1.1\r\n")
-                append("Host: $hostHeader\r\n")
-                append("Connection: close\r\n")
-                append("Accept: */*\r\n")
-                var hasContentType = false
-                request.headers.forEach { (k, v) ->
-                    val lk = k.lowercase(Locale.ROOT)
-                    if (lk == "host" || lk == "connection" || lk == "content-length") return@forEach
-                    if (lk == "content-type") hasContentType = true
-                    append("$k: $v\r\n")
-                }
-                if (bodyBytes != null) {
-                    if (!hasContentType) append("Content-Type: application/json; charset=utf-8\r\n")
-                    append("Content-Length: ${bodyBytes.size}\r\n")
-                }
-                append("\r\n")
-            }
-            out.write(headers.toByteArray(Charsets.US_ASCII))
-            if (bodyBytes != null) out.write(bodyBytes)
-            out.flush()
-
-            val input = BufferedInputStream(socket.getInputStream())
-            val statusLine = readAsciiLine(input) ?: throw IOException("Empty HTTP response from $address")
-            val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
-                ?: throw IOException("Malformed HTTP status line: $statusLine")
-
-            val respHeaders = LinkedHashMap<String, String>()
-            while (true) {
-                val line = readAsciiLine(input) ?: break
-                if (line.isEmpty()) break
-                val colon = line.indexOf(':')
-                if (colon > 0) {
-                    respHeaders[line.substring(0, colon).trim().lowercase(Locale.ROOT)] =
-                        line.substring(colon + 1).trim()
-                }
-            }
-
-            val chunked = respHeaders["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
-            val contentLength = respHeaders["content-length"]?.toIntOrNull()
-            val payloadBytes = when {
-                chunked -> readChunkedBody(input)
-                contentLength != null && contentLength >= 0 -> readFixedBytes(input, contentLength)
-                else -> input.readBytes()
-            }
-            return HttpResponseSpec(code, payloadBytes.toString(Charsets.UTF_8))
-        }
-    }
-
-    private fun readAsciiLine(input: BufferedInputStream): String? {
-        val baos = ByteArrayOutputStream(64)
-        while (true) {
-            val b = input.read()
-            if (b == -1) return if (baos.size() == 0) null else baos.toString("US-ASCII")
-            if (b == '\n'.code) {
-                val bytes = baos.toByteArray()
-                val end = if (bytes.isNotEmpty() && bytes[bytes.lastIndex] == '\r'.code.toByte()) bytes.size - 1 else bytes.size
-                return String(bytes, 0, end, Charsets.US_ASCII)
-            }
-            baos.write(b)
-        }
-    }
-
-    private fun readFixedBytes(input: BufferedInputStream, length: Int): ByteArray {
-        val out = ByteArrayOutputStream(length)
-        var remaining = length
-        val buf = ByteArray(4096)
-        while (remaining > 0) {
-            val read = input.read(buf, 0, minOf(buf.size, remaining))
-            if (read == -1) break
-            out.write(buf, 0, read)
-            remaining -= read
-        }
-        return out.toByteArray()
-    }
-
-    private fun readChunkedBody(input: BufferedInputStream): ByteArray {
-        val out = ByteArrayOutputStream()
-        while (true) {
-            val sizeLine = readAsciiLine(input) ?: break
-            val hex = sizeLine.substringBefore(';').trim()
-            val chunkSize = hex.toIntOrNull(16) ?: break
-            if (chunkSize == 0) {
-                // Consume trailing headers if any
-                while (true) {
-                    val trailer = readAsciiLine(input) ?: break
-                    if (trailer.isEmpty()) break
-                }
-                break
-            }
-            out.write(readFixedBytes(input, chunkSize))
-            readAsciiLine(input) // CRLF after chunk
-        }
-        return out.toByteArray()
-    }
+        authorized: AuthorizedRequest,
+        checkPolicy: () -> Unit
+    ): HttpResponseSpec
 }
 
-/**
- * Masks raw phone numbers, emails, and private contacts/notes before any outbound payload leaves the device.
- */
 object OutboundPayloadSanitizer {
     private val phoneRegex = Regex("(?<!\\w)\\+?\\d[\\d ()-]{6,18}\\d(?!\\w)")
     private val emailRegex = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
 
     fun sanitize(payload: String, extraSensitiveTerms: Set<String> = emptySet(), allowSensitive: Boolean = false): String {
         if (allowSensitive || payload.isBlank()) return payload
-        var out = payload
-            .replace(emailRegex, "[REDACTED_EMAIL]")
-            .replace(phoneRegex, "[REDACTED_PHONE]")
-        for (term in extraSensitiveTerms) {
-            val clean = term.trim()
-            if (clean.length >= 3) {
-                out = out.replace(clean, "[REDACTED_PRIVATE]", ignoreCase = true)
+        fun redact(text: String): String {
+            var output = text.replace(emailRegex, "[REDACTED_EMAIL]").replace(phoneRegex, "[REDACTED_PHONE]")
+            for (term in extraSensitiveTerms) {
+                val clean = term.trim()
+                if (clean.length >= 3) output = output.replace(clean, "[REDACTED_PRIVATE]", ignoreCase = true)
             }
+            return output
         }
-        return out
+        fun redactValue(value: Any?): Any? = when (value) {
+            is String -> redact(value)
+            is Map<*, *> -> value.mapValues { (_, item) -> redactValue(item) }
+            is List<*> -> value.map(::redactValue)
+            else -> value
+        }
+        val content = payload.trim()
+        val structured: Any? = when {
+            content.startsWith('{') && content.endsWith('}') -> JsonCodec.parseObject(content).getOrNull()
+            content.startsWith('[') && content.endsWith(']') -> JsonCodec.parseArray(content).getOrNull()
+            else -> null
+        }
+        return if (structured == null) redact(payload) else JsonCodec.encode(redactValue(structured))
     }
 }
 
-/**
- * Single mandatory zero-trust egress policy gate for ALL network operations in Mate.
- * - Defaults to NetworkMode.OFFLINE_ONLY (zero DNS lookups, zero sockets).
- * - Privacy Mode acts as an unconditional kill-switch before any DNS resolution.
- * - LOCAL_LAN_ONLY validates BOTH host classification and resolved IP addresses (anti-DNS-rebinding).
- * - ALLOWLISTED_CONNECTORS permits explicitly allowlisted HTTPS hosts (never public cleartext HTTP).
- */
 class NetworkPolicyGate(
     private val configProvider: () -> NetworkPolicyConfig,
     private val auditLogger: suspend (NetworkAuditRecord) -> Unit = {},
-    private val dnsResolver: (String) -> List<InetAddress> = { host -> InetAddress.getAllByName(host).toList() }
+    private val dnsResolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }
 ) {
+    private data class Destination(val host: String, val port: Int, val isLan: Boolean)
+
     fun canAttempt(url: String): Boolean = runCatching {
-        val cfg = configProvider()
-        if (cfg.privacyMode || cfg.mode == NetworkMode.OFFLINE_ONLY) return false
-        val uri = URI(url.trim())
-        val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
-        val host = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } ?: return false
-        when (cfg.mode) {
-            NetworkMode.OFFLINE_ONLY -> false
-            NetworkMode.LOCAL_LAN_ONLY -> (scheme == "http" || scheme == "https") && isLanOrLoopbackHost(host)
-            NetworkMode.ALLOWLISTED_CONNECTORS ->
-                if (isLanOrLoopbackHost(host)) (scheme == "http" || scheme == "https")
-                else scheme == "https" && cfg.allowlistedHosts.any { it.equals(host, ignoreCase = true) }
-        }
-    }.getOrDefault(false)
+        destination(HttpRequestSpec(url), configProvider())
+    }.isSuccess
 
     suspend fun authorizeAndSanitize(request: HttpRequestSpec): String? =
         authorizeAndResolve(request).sanitizedBody
 
     suspend fun authorizeAndResolve(request: HttpRequestSpec): AuthorizedRequest {
-        val cfg = configProvider()
-        val uri = runCatching { URI(request.url.trim()) }.getOrNull()
-        val scheme = uri?.scheme?.lowercase(Locale.ROOT).orEmpty()
-        val host = uri?.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }.orEmpty()
-        val rawBytes = request.body?.toByteArray(Charsets.UTF_8)?.size ?: 0
-
-        if (cfg.privacyMode) {
-            auditLogger(
-                NetworkAuditRecord(host, request.url, request.method, rawBytes, 0, request.toolId, allowed = false, reason = "Privacy Mode active")
-            )
-            throw NetworkBlockedByPrivacyException()
-        }
-
-        if (cfg.mode == NetworkMode.OFFLINE_ONLY) {
-            auditLogger(
-                NetworkAuditRecord(host, request.url, request.method, rawBytes, 0, request.toolId, allowed = false, reason = "OFFLINE_ONLY")
-            )
-            throw NetworkBlockedException("Outbound call to '$host' blocked: Mate is in OFFLINE_ONLY mode.")
-        }
-
-        if (host.isBlank() || (scheme != "http" && scheme != "https")) {
-            auditLogger(
-                NetworkAuditRecord(host, request.url, request.method, rawBytes, 0, request.toolId, allowed = false, reason = "Invalid URL or scheme")
-            )
-            throw NetworkBlockedException("Invalid destination URL or unsupported scheme.")
-        }
-
-        val isLanHost = isLanOrLoopbackHost(host)
-        var verifiedLanAddr: InetAddress? = null
-
-        when (cfg.mode) {
-            NetworkMode.LOCAL_LAN_ONLY -> {
-                if (!isLanHost) {
-                    val reason = "Host '$host' not permitted under LOCAL_LAN_ONLY"
-                    auditLogger(NetworkAuditRecord(host, request.url, request.method, rawBytes, 0, request.toolId, allowed = false, reason = reason))
-                    throw NetworkBlockedException(reason)
-                }
-                verifiedLanAddr = resolveAndVerifyPrivateIps(host, request, rawBytes)
+        try {
+            val cfg = configProvider()
+            val target = destination(request, cfg)
+            validateRequest(request)
+            val addresses = try {
+                runInterruptible(Dispatchers.IO) { dnsResolver(target.host) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw NetworkBlockedException("The connector's destination could not be resolved.")
             }
-            NetworkMode.ALLOWLISTED_CONNECTORS -> {
-                val allowlisted = cfg.allowlistedHosts.any { it.equals(host, ignoreCase = true) }
-                if (!isLanHost && !allowlisted) {
-                    val reason = "Host '$host' not permitted under ALLOWLISTED_CONNECTORS"
-                    auditLogger(NetworkAuditRecord(host, request.url, request.method, rawBytes, 0, request.toolId, allowed = false, reason = reason))
-                    throw NetworkBlockedException(reason)
-                }
-                if (!isLanHost && scheme != "https") {
-                    val reason = "Cleartext HTTP to non-LAN host '$host' blocked"
-                    auditLogger(NetworkAuditRecord(host, request.url, request.method, rawBytes, 0, request.toolId, allowed = false, reason = reason))
-                    throw NetworkBlockedException(reason)
-                }
-                if (isLanHost) {
-                    verifiedLanAddr = resolveAndVerifyPrivateIps(host, request, rawBytes)
-                }
+            if (addresses.isEmpty() || addresses.any { !validAddress(it, target.isLan) }) {
+                throw NetworkBlockedException("DNS rebinding protection rejected the resolved address.")
             }
-            NetworkMode.OFFLINE_ONLY -> Unit
-        }
 
-        val sanitized = request.body?.let {
-            OutboundPayloadSanitizer.sanitize(it, cfg.sensitiveTerms, request.allowSensitivePayload)
+            val body = request.body?.let {
+                OutboundPayloadSanitizer.sanitize(it, cfg.sensitiveTerms, request.allowSensitivePayload)
+            }
+            if (body.utf8Size() > request.maxRequestBytes) {
+                throw NetworkBlockedException("Connector request exceeds its size limit.")
+            }
+            return AuthorizedRequest(body, addresses.first(), target.isLan, cfg.sensitiveTerms.toSet()).also { recheck(request, it) }
+        } catch (failure: SecurityException) {
+            audit(request, false, failure.message ?: "Connector request blocked.")
+            throw failure
         }
-        return AuthorizedRequest(sanitized, verifiedLanAddr)
     }
 
-    private suspend fun resolveAndVerifyPrivateIps(
-        host: String,
-        request: HttpRequestSpec,
-        rawBytes: Int
-    ): InetAddress {
-        val cleanHost = host.trim('[', ']')
-        val addresses = try {
-            withContext(Dispatchers.IO) { dnsResolver(cleanHost) }
-        } catch (e: Exception) {
-            val reason = "DNS resolution failed for LAN host '$host'"
-            auditLogger(NetworkAuditRecord(host, request.url, request.method, rawBytes, 0, request.toolId, allowed = false, reason = reason))
-            throw NetworkBlockedException(reason)
+    fun recheck(request: HttpRequestSpec, authorized: AuthorizedRequest) {
+        val config = configProvider()
+        val target = destination(request, config)
+        if (target.isLan != authorized.isLan || !validAddress(authorized.resolvedAddress, target.isLan)) {
+            throw NetworkBlockedException("The connector's destination changed while preparing the request.")
         }
-        if (addresses.isEmpty() || addresses.any { !isPrivateOrLoopbackAddress(it) }) {
-            val bad = addresses.firstOrNull { !isPrivateOrLoopbackAddress(it) }?.hostAddress ?: "none"
-            val reason = "DNS rebinding guard blocked '$host' (resolved to non-private IP: $bad)"
-            auditLogger(NetworkAuditRecord(host, request.url, request.method, rawBytes, 0, request.toolId, allowed = false, reason = reason))
-            throw NetworkBlockedException(reason)
+        if (request.body != null && !request.allowSensitivePayload && !authorized.sensitiveTerms.containsAll(config.sensitiveTerms)) {
+            throw NetworkBlockedException("The privacy context changed while preparing the request.")
         }
-        return addresses.first()
+    }
+
+    private fun destination(request: HttpRequestSpec, cfg: NetworkPolicyConfig): Destination {
+        if (cfg.privacyMode) throw NetworkBlockedByPrivacyException()
+        if (cfg.mode == NetworkMode.OFFLINE_ONLY) throw NetworkBlockedException("Offline Mode blocks connector requests.")
+        if (request.authorizationCheck?.invoke() == false)
+            throw NetworkBlockedException("Connector consent or access is unavailable.")
+        val uri = parseHttpUri(request.url)
+        val scheme = uri.scheme.lowercase(Locale.ROOT)
+        val host = uri.host.lowercase(Locale.ROOT).trim('[', ']')
+        val port = if (uri.port == -1) if (scheme == "https") 443 else 80 else uri.port
+        val lan = isLanOrLoopbackHost(host)
+        val explicitlyAllowed = cfg.allowlistedHosts.any { it.equals(host, ignoreCase = true) }
+        if (request.requiredHttpsHost != null &&
+            (cfg.mode != NetworkMode.ALLOWLISTED_CONNECTORS || !explicitlyAllowed || lan ||
+                host != request.requiredHttpsHost.lowercase(Locale.ROOT) || scheme != "https" || port != 443)) {
+            throw NetworkBlockedException("This connector requires its exact allowlisted HTTPS origin.")
+        }
+        if (lan) {
+            if (port !in defaultLanPorts && port !in cfg.privatePortsByHost[host].orEmpty()) {
+                throw NetworkBlockedException("The LAN destination port is outside the configured ports.")
+            }
+        } else if (cfg.mode != NetworkMode.ALLOWLISTED_CONNECTORS || !explicitlyAllowed || scheme != "https" || port != 443) {
+            throw NetworkBlockedException("The destination is outside Mate's allowed network origins.")
+        }
+        if (scheme != "https" && request.headers.keys.any { it.lowercase(Locale.ROOT) in credentialHeaders }) {
+            throw NetworkBlockedException("Connector credentials require HTTPS.")
+        }
+        return Destination(host, port, lan)
+    }
+
+    private fun validateRequest(request: HttpRequestSpec) {
+        if (request.method.uppercase(Locale.ROOT) !in supportedMethods ||
+            (request.body != null && request.method.uppercase(Locale.ROOT) in setOf("GET", "HEAD"))) {
+            throw NetworkBlockedException("Unsupported HTTP request method or body.")
+        }
+        if (request.maxRequestBytes !in 1..4 * 1024 * 1024 || request.maxResponseBytes !in 1..8 * 1024 * 1024 ||
+            request.body.orEmpty().length > request.maxRequestBytes || request.body.utf8Size() > request.maxRequestBytes) {
+            throw NetworkBlockedException("Connector request exceeds its size limit.")
+        }
+        val names = request.headers.keys.map { it.lowercase(Locale.ROOT) }
+        if (names.size != names.distinct().size || names.any { it in transportHeaders } ||
+            request.headers.size > 32 || request.headers.entries.any { (name, value) ->
+                !headerName.matches(name) || value.length > 4096 || value.any { it.code !in 32..126 }
+            }) {
+            throw NetworkBlockedException("Invalid connector headers.")
+        }
     }
 
     suspend fun recordSuccess(request: HttpRequestSpec, bytesOut: Int, bytesIn: Int, statusCode: Int) {
-        val host = extractHost(request.url).orEmpty()
-        auditLogger(
-            NetworkAuditRecord(
-                host = host,
-                url = request.url,
-                method = request.method,
-                bytesOut = bytesOut,
-                bytesIn = bytesIn,
-                toolId = request.toolId,
-                allowed = true,
-                reason = "HTTP $statusCode"
-            )
-        )
+        audit(request, true, "HTTP $statusCode", bytesOut, bytesIn)
+    }
+
+    fun filterResponseCredentials(request: HttpRequestSpec, response: HttpResponseSpec): HttpResponseSpec {
+        for ((name, value) in request.headers) {
+            if (name.lowercase(Locale.ROOT) !in credentialHeaders || value.isBlank()) continue
+            val token = if (name.equals("authorization", true)) value.substringAfter(' ', "") else ""
+            if (value in response.body || token.isNotBlank() && token in response.body) {
+                return response.copy(body = "")
+            }
+        }
+        return response
+    }
+
+    private suspend fun audit(request: HttpRequestSpec, allowed: Boolean, reason: String, bytesOut: Int = 0, bytesIn: Int = 0) {
+        val origin = runCatching { parseHttpUri(request.url) }.getOrNull()
+        val host = origin?.host.orEmpty()
+        val originLabel = origin?.let { "${it.scheme}://${it.rawAuthority}" }.orEmpty()
+        auditLogger(NetworkAuditRecord(host, originLabel, request.method.take(12), bytesOut, bytesIn,
+            request.toolId.take(100), allowed = allowed, reason = reason))
     }
 
     companion object {
+        private val defaultLanPorts = setOf(80, 443, 8080, 11434, 20128)
+        private val supportedMethods = setOf("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+        private val credentialHeaders = setOf("authorization", "proxy-authorization", "cookie", "x-api-key", "x-goog-api-key")
+        private val credentialParameters = setOf("key", "apikey", "api_key", "access_token", "token", "password", "secret")
+        private val transportHeaders = setOf("host", "connection", "content-length", "transfer-encoding",
+            "upgrade", "accept-encoding", "proxy-authorization", "expect", "trailer")
+        private val headerName = Regex("[A-Za-z0-9!#%&'*+.^_`|~-]{1,64}")
+
+        internal fun parseHttpUri(url: String): URI {
+            val uri = runCatching { URI(url.trim()) }.getOrNull()
+            if (uri?.host.isNullOrBlank() || uri == null || !uri.isAbsolute || uri.isOpaque ||
+                uri.scheme.lowercase(Locale.ROOT) !in setOf("http", "https") || uri.rawUserInfo != null ||
+                uri.rawFragment != null || uri.host.endsWith('.') || '%' in uri.rawAuthority ||
+                uri.port !in -1..65535 || uri.port == 0 || url.length > 4096) {
+                throw NetworkBlockedException("Invalid connector destination.")
+            }
+            if (uri.query.orEmpty().split('&').any { it.substringBefore('=').lowercase(Locale.ROOT) in credentialParameters }) {
+                throw NetworkBlockedException("Connector credentials belong in HTTPS headers.")
+            }
+            return uri
+        }
+
         fun extractHost(url: String): String? = runCatching {
-            URI(url.trim()).host?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+            parseHttpUri(url).host.lowercase(Locale.ROOT)
         }.getOrNull()
 
         fun isNumericIpHost(host: String): Boolean {
-            val h = host.lowercase(Locale.ROOT).trim('[', ']')
-            val parts = h.split('.')
-            if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) return true
-            return h.contains(':')
+            val clean = host.trim('[', ']')
+            val parts = clean.split('.')
+            return ':' in clean || (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 })
         }
 
-        fun isPrivateOrLoopbackAddress(addr: InetAddress): Boolean {
-            if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
-            val raw = addr.address
-            if (raw.size == 4) {
-                val a = raw[0].toInt() and 0xFF
-                val b = raw[1].toInt() and 0xFF
-                if (a == 10 || a == 127) return true
-                if (a == 192 && b == 168) return true
-                if (a == 172 && b in 16..31) return true
-                if (a == 169 && b == 254) return true
-                return false
-            }
-            if (raw.size == 16) {
-                val first = raw[0].toInt() and 0xFF
-                // Unique Local IPv6 (fc00::/7) or link-local fe80::/10
-                if ((first and 0xFE) == 0xFC) return true
-            }
-            return false
+        fun isPrivateOrLoopbackAddress(address: InetAddress): Boolean {
+            if (address.isLoopbackAddress || address.isSiteLocalAddress || address.isLinkLocalAddress) return true
+            val raw = address.address
+            return raw.size == 16 && (raw[0].toInt() and 0xFE) == 0xFC
+        }
+
+        private fun validAddress(address: InetAddress, expectLan: Boolean): Boolean {
+            if (address.isAnyLocalAddress || address.isMulticastAddress) return false
+            if (expectLan) return isPrivateOrLoopbackAddress(address)
+            if (isPrivateOrLoopbackAddress(address)) return false
+            val raw = address.address
+            val first = raw[0].toInt() and 0xFF
+            val second = raw[1].toInt() and 0xFF
+            val third = raw[2].toInt() and 0xFF
+            val fourth = raw[3].toInt() and 0xFF
+            if (raw.size == 16) return first in 0x20..0x3F &&
+                !(first == 0x20 && second == 1 && third == 0x0D && fourth == 0xB8)
+            return first in 1..223 && !(first == 100 && second in 64..127) &&
+                !(first == 198 && (second in 18..19 || second == 51 && third == 100)) &&
+                !(first == 192 && (second == 0 && third in setOf(0, 2) || second == 88 && third == 99)) &&
+                !(first == 203 && second == 0 && third == 113)
         }
 
         fun isLanOrLoopbackHost(host: String): Boolean {
-            val h = host.lowercase(Locale.ROOT).trim('[', ']')
-            if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h.endsWith(".local") ||
-                h.endsWith(".home.arpa") || h.endsWith(".lan")
-            ) return true
-            val parts = h.split('.')
-            if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
-                val a = parts[0].toInt()
-                val b = parts[1].toInt()
-                if (a == 10 || a == 127) return true
-                if (a == 192 && b == 168) return true
-                if (a == 172 && b in 16..31) return true
-                if (a == 169 && b == 254) return true
-            }
-            return false
+            val name = host.lowercase(Locale.ROOT).trim('[', ']')
+            if (name == "localhost" || name.endsWith(".local") || name.endsWith(".home.arpa") || name.endsWith(".lan")) return true
+            return isNumericIpHost(name) && runCatching {
+                isPrivateOrLoopbackAddress(InetAddress.getByName(name))
+            }.getOrDefault(false)
         }
     }
 }
 
-/** Single outbound HTTP chokepoint enforcing [NetworkPolicyGate] and PII scrubbing. */
+private fun String?.utf8Size(): Int = this?.toByteArray(Charsets.UTF_8)?.size ?: 0
+
 class SafeHttpClient(
     val gate: NetworkPolicyGate,
-    private val transport: HttpTransport = UrlConnectionHttpTransport()
+    private val transport: HttpTransport = BoundHttpTransport(),
+    private val requestsPerMinute: Int = 60
 ) {
-    suspend fun execute(request: HttpRequestSpec): HttpResponseSpec {
+    private val active = ConcurrentHashMap<Deferred<HttpResponseSpec>, String>()
+    private val requestTimes = ArrayDeque<Long>()
+    private val inFlight = Semaphore(4)
+
+    fun cancelActiveRequests(toolId: String? = null) {
+        active.forEach { (operation, owner) ->
+            if (toolId == null || owner == toolId) operation.cancel(CancellationException("Connector request cancelled."))
+        }
+    }
+
+    suspend fun execute(request: HttpRequestSpec): HttpResponseSpec = coroutineScope {
+        val operation = async(start = CoroutineStart.LAZY) {
+            val timeout = request.timeoutMs.coerceIn(1000, 60_000)
+            withTimeout(timeout.toLong()) {
+                try {
+                    inFlight.withPermit { executeOnce(request.copy(timeoutMs = timeout)) }
+                } catch (failure: java.io.IOException) {
+                    val readOnly = request.method.equals("GET", true) || request.method.equals("HEAD", true)
+                    if (request.readRetries <= 0 || !readOnly ||
+                        (failure !is ConnectException && failure !is SocketTimeoutException)) throw failure
+                    inFlight.withPermit { executeOnce(request.copy(timeoutMs = timeout)) }
+                }
+            }
+        }
+        active[operation] = request.toolId
+        try {
+            operation.await()
+        } finally {
+            active.remove(operation)
+        }
+    }
+
+    private suspend fun executeOnce(request: HttpRequestSpec): HttpResponseSpec {
         val authorized = gate.authorizeAndResolve(request)
-        val outBytes = authorized.sanitizedBody?.toByteArray(Charsets.UTF_8)?.size ?: 0
-        val resp = if (transport is ResolvedHttpTransport) {
-            transport.send(request, authorized.sanitizedBody, authorized.resolvedLanAddress)
+        reserveRequest()
+        gate.recheck(request, authorized)
+        val response = if (transport is ResolvedHttpTransport) {
+            transport.sendResolved(request, authorized) { gate.recheck(request, authorized) }
         } else {
             transport.send(request, authorized.sanitizedBody)
         }
-        val inBytes = resp.body.toByteArray(Charsets.UTF_8).size
-        gate.recordSuccess(request, outBytes, inBytes, resp.statusCode)
-        return resp
+        val bytesIn = response.body.utf8Size()
+        if (bytesIn > request.maxResponseBytes) throw NetworkBlockedException("Connector response exceeds its size limit.")
+        if (response.statusCode in 300..399) throw NetworkBlockedException("Connector redirects are disabled.")
+        gate.recheck(request, authorized)
+        gate.recordSuccess(request, authorized.sanitizedBody.utf8Size(), bytesIn, response.statusCode)
+        return gate.filterResponseCredentials(request, response)
+    }
+
+    private fun reserveRequest() = synchronized(requestTimes) {
+        val now = System.nanoTime()
+        while (requestTimes.isNotEmpty() && now - requestTimes.first() >= 60_000_000_000L) requestTimes.removeFirst()
+        if (requestTimes.size >= requestsPerMinute.coerceIn(1, 120)) {
+            throw NetworkBlockedException("Mate's connector request limit has been reached.")
+        }
+        requestTimes.addLast(now)
     }
 }

@@ -12,7 +12,7 @@ import java.sql.DriverManager
 class RoomMigrationAndMemoryJvmTest {
 
     @Test
-    fun migration1To2ExecutesCleanlyOnRealV1SchemaWithZeroDataLoss() {
+    fun migrationsFromV1PreserveDataAndQuarantineLegacyInterruptedActions() {
         val schemaFile = listOf(
             File("schemas/dev.mate.assistant.MateTasksStore/1.json"),
             File("app/schemas/dev.mate.assistant.MateTasksStore/1.json")
@@ -47,7 +47,7 @@ class RoomMigrationAndMemoryJvmTest {
                 stmt.execute("INSERT INTO auton_lessons (kind, patternKey, contextPkg, resolution, failureReason, failCount, successCount, updatedAt) VALUES ('PHRASE_FIX', 'check juice', '', 'check battery', '', 0, 2, 100)")
             }
 
-            // Execute Room Migrations 1 -> 2 -> 3 -> 4 -> 5
+            // Upgrade an existing database through the pre-ledger schema.
             val proxy = jdbcProxy(conn)
             MateTasksStore.MIGRATION_1_2.migrate(proxy)
             MateTasksStore.MIGRATION_2_3.migrate(proxy)
@@ -129,6 +129,47 @@ class RoomMigrationAndMemoryJvmTest {
                 stmt.executeQuery("SELECT COUNT(*) FROM audit_events").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM missions").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
                 stmt.executeQuery("SELECT COUNT(*) FROM pulse_briefings").use { rs -> assertTrue(rs.next()); assertEquals(1, rs.getInt(1)) }
+                stmt.executeUpdate("UPDATE task_nodes SET status = 'RUNNING' WHERE graphId = 'g-1'")
+                stmt.executeUpdate("UPDATE scheduled_chains SET status = 'Running'")
+            }
+
+            MateTasksStore.MIGRATION_5_6.migrate(proxy)
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery("SELECT status, title FROM task_nodes WHERE graphId = 'g-1'").use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("OUTCOME_UNKNOWN", rs.getString("status"))
+                    assertEquals("Time", rs.getString("title"))
+                }
+                stmt.executeQuery("SELECT status, title FROM scheduled_chains").use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("Outcome unknown", rs.getString("status"))
+                    assertEquals("Morning ping", rs.getString("title"))
+                }
+                stmt.executeQuery("SELECT content FROM notes").use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("Gate code is 4412", rs.getString("content"))
+                }
+                val insert = "INSERT OR IGNORE INTO external_dispatches (attemptId, executionId, nodeId, requestId, channel, outcome, updatedAt) "
+                assertEquals(1, stmt.executeUpdate(insert + "VALUES ('a-1', 'g-1', 'n1', 'r-1', 'message', 'RUNNING', 100)"))
+                assertEquals(0, stmt.executeUpdate(insert + "VALUES ('a-2', 'g-1', 'n1', 'r-2', 'reply', 'RUNNING', 101)"))
+                assertEquals(1, stmt.executeUpdate(insert + "VALUES ('a-3', 'g-1', 'n2', 'r-1', 'message', 'RUNNING', 102)"))
+                stmt.executeUpdate(
+                    """INSERT INTO scheduled_chains (title,stepsRaw,triggerAtMs,timeZone,status,lastOutput,createdAt)
+                        VALUES ('Legacy send','mate-steps-v1:[{"kind":"Message"}]',1000,'UTC','Scheduled','',100)"""
+                )
+            }
+            MateTasksStore.MIGRATION_6_7.migrate(proxy)
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery("SELECT executionMode, expiresAtMs FROM scheduled_chains WHERE title = 'Legacy send'").use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("RUN_QUIETLY", rs.getString("executionMode"))
+                    assertEquals(901000L, rs.getLong("expiresAtMs"))
+                }
+                stmt.executeQuery("SELECT executionMode, expiresAtMs FROM scheduled_chains WHERE title = 'Morning ping'").use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("RUN_QUIETLY", rs.getString("executionMode"))
+                    assertEquals(0L, rs.getLong("expiresAtMs"))
+                }
             }
         }
     }

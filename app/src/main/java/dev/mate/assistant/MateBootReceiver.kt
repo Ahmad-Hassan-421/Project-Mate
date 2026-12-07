@@ -21,20 +21,20 @@ internal object BootRecoveryCoordinator {
             return RecoverySummary(userUnlocked = false)
         }
         val dao = app.tasksStore.tasks()
-        val recoveredGraphs = dao.recoverInterruptedGraphs(nowMs)
-        val recoveredChains = dao.recoverInterruptedChains()
+        val (recoveredChains, recoveredGraphs) = app.schedulerRecovery.await()
 
         val upcomingReminders = dao.upcomingReminders(nowMs)
         upcomingReminders.forEach { ReminderScheduler.schedule(app, it) }
 
         val upcomingChains = dao.upcomingChains(nowMs)
         upcomingChains.forEach { ReminderScheduler.scheduleChain(app, it) }
+        ReminderScheduler.rearmWaitingDeadlines(app)
 
         app.triggerBus.ensurePeriodicSweepScheduled()
 
         val keyLocked = app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
+        ReminderScheduler.resumeDueChains(app)
         if (!keyLocked) {
-            ReminderScheduler.resumeDueChains(app)
             app.orchestrator.resumePendingDagGraphs(app)
         }
         return RecoverySummary(
@@ -64,7 +64,6 @@ class MateBootReceiver : BroadcastReceiver() {
         val action = intent.action ?: return
         if (action !in setOf(
                 Intent.ACTION_BOOT_COMPLETED,
-                Intent.ACTION_LOCKED_BOOT_COMPLETED,
                 Intent.ACTION_USER_UNLOCKED,
                 Intent.ACTION_MY_PACKAGE_REPLACED
             )

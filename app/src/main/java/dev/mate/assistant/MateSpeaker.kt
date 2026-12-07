@@ -6,10 +6,12 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
+import dev.mate.commands.VoiceTurnPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +41,7 @@ class MateSpeaker(context: Context) {
     private var engine: TextToSpeech? = null
     private var initialized = false
     private var generation = 0
+    private var lastPlaybackEnd: Long? = null
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private var focusRequest: AudioFocusRequest? = null
 
@@ -75,6 +78,9 @@ class MateSpeaker(context: Context) {
             speakingText.contains(keyword, true)
         }
     }
+
+    internal fun remainingPlaybackTail(): Long =
+        VoiceTurnPolicy.remainingPlaybackTail(SystemClock.elapsedRealtime(), lastPlaybackEnd)
 
     private fun initialize(selection: String) {
         engine?.shutdown()
@@ -165,6 +171,7 @@ class MateSpeaker(context: Context) {
         if (id == null || id != current) return
         current = null
         embeddedPlayback = null
+        lastPlaybackEnd = SystemClock.elapsedRealtime()
         speaking.value = false
         speakingText = ""
         abandonSpeechFocus()
@@ -257,6 +264,7 @@ class MateSpeaker(context: Context) {
     }
 
     fun stop() {
+        if (speaking.value) lastPlaybackEnd = SystemClock.elapsedRealtime()
         embeddedPlayback?.cancel()
         embeddedPlayback = null
         waiting = null

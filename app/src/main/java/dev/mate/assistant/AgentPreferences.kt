@@ -1,73 +1,61 @@
 package dev.mate.assistant
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.Base64
+import dev.mate.commands.VoiceTurnPolicy
+import dev.mate.tools.GeminiModel
+import dev.mate.tools.GeminiReasoningMode
+import dev.mate.tools.GeminiUsageSummary
 import kotlinx.coroutines.flow.MutableStateFlow
-import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
-private object ApiKeyVault {
-    private const val KEY_ALIAS = "mate_lan_api_key_v1"
-    private const val PREFIX = "KS1:"
-
-    private fun getOrCreateKey(): SecretKey? = runCatching {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(KEY_ALIAS, null) as? SecretKey) ?: run {
-            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-            gen.init(
-                KeyGenParameterSpec.Builder(
-                    KEY_ALIAS,
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-                )
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .build()
-            )
-            gen.generateKey()
-        }
-    }.getOrNull()
-
-    fun seal(raw: String): String {
-        val clean = raw.trim()
-        if (clean.isEmpty()) return ""
-        val key = getOrCreateKey() ?: return clean
-        return runCatching {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            val cipherText = cipher.doFinal(clean.toByteArray(Charsets.UTF_8))
-            val packed = ByteArray(cipher.iv.size + cipherText.size)
-            System.arraycopy(cipher.iv, 0, packed, 0, cipher.iv.size)
-            System.arraycopy(cipherText, 0, packed, cipher.iv.size, cipherText.size)
-            PREFIX + Base64.encodeToString(packed, Base64.NO_WRAP)
-        }.getOrDefault(clean)
-    }
-
-    fun unseal(stored: String): String {
-        if (stored.isBlank()) return ""
-        if (!stored.startsWith(PREFIX)) return stored
-        val key = getOrCreateKey() ?: return ""
-        return runCatching {
-            val packed = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
-            if (packed.size <= 12) return ""
-            val iv = packed.copyOfRange(0, 12)
-            val body = packed.copyOfRange(12, packed.size)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-            cipher.doFinal(body).toString(Charsets.UTF_8)
-        }.getOrDefault("")
-    }
+internal enum class QuietGuardControl(val label: String, val enabledByDefault: Boolean) {
+    SIM("SIM call screening", true),
+    WHATSAPP("WhatsApp call handling", true),
+    NOTIFICATIONS("Notification silencing", true),
+    SMS_NOTICE("SMS notice", false),
+    WHATSAPP_NOTICE("WhatsApp notice", false),
+    RINGER("Device-wide ringer changes", false),
+    DND("Do Not Disturb changes", false),
+    RECORDS("Activity recording", true)
 }
 
 class AgentPreferences(context: Context) {
     private val store = context.getSharedPreferences("agent", Context.MODE_PRIVATE)
+    private val credentialPreferences = context.getSharedPreferences("connector_credentials", Context.MODE_PRIVATE)
+    private val credentialStorage = object : CredentialStorage {
+        override fun get(name: String): String? = credentialPreferences.getString(name, null)
+        override fun put(name: String, value: String?): Boolean =
+            credentialPreferences.edit().putString(name, value).commit()
+    }
+    private val vault = ApiKeyVault(credentialStorage, AndroidCredentialCipher("mate_lan_api_key_v1"))
+    private val geminiVault = ApiKeyVault(credentialStorage, AndroidCredentialCipher("mate_gemini_api_key_v1"))
+    private val geminiCredential = "geminiApiKey"
+    private val lanCredential = "remoteLlmApiKey"
+    private val credentialLock = Any()
+    private var legacyCleanupFailed = false
+
+    init {
+        val endpoint = store.getString("remoteLlmEndpoint", "").orEmpty()
+        if (endpoint.isNotBlank() && lanOrigin(endpoint) == null && !store.edit().remove("remoteLlmEndpoint").commit()) {
+            legacyCleanupFailed = true
+        }
+        store.getString(lanCredential, null)?.let { legacy ->
+            vault.migrateLegacy(lanCredential, legacy)
+            if (vault.status(lanCredential) == ApiKeyVault.Status.STORED) {
+                credentialPreferences.edit().putString("lanCredentialOrigin", lanOrigin(remoteLlmEndpoint)).commit()
+            }
+            if (!store.edit().remove(lanCredential).commit()) legacyCleanupFailed = true
+        }
+    }
+
+    @Volatile internal var onNetworkPolicyChanged: (() -> Unit)? = null
     val revision = MutableStateFlow(0)
     private fun notifyChanged() { revision.value = revision.value + 1 }
+    internal fun quietGuardEnabled(control: QuietGuardControl): Boolean =
+        store.getBoolean("quietGuard.${control.name}", control.enabledByDefault)
+    internal fun setQuietGuardEnabled(control: QuietGuardControl, enabled: Boolean) {
+        store.edit().putBoolean("quietGuard.${control.name}", enabled).apply()
+        notifyChanged()
+    }
     internal fun recordVoiceActivation(on: Boolean) { store.edit().putBoolean("voiceActivation", on).apply() }
     internal val lastActivationState get() = store.getBoolean("voiceActivation", false)
     var recognizer: String
@@ -93,7 +81,12 @@ class AgentPreferences(context: Context) {
         set(value) { store.edit().putString("ttsEngine", value).apply(); notifyChanged() }
     var privacyMode: Boolean
         get() = store.getBoolean("privacyMode", false)
-        set(value) { store.edit().putBoolean("privacyMode", value).apply(); notifyChanged() }
+        set(value) {
+            if (privacyMode == value) return
+            store.edit().putBoolean("privacyMode", value).apply()
+            onNetworkPolicyChanged?.invoke()
+            notifyChanged()
+        }
     internal fun consumeLegacyFastCommunicationFlag(): Boolean {
         val hadLegacy = store.getBoolean("fastCommunication", false)
         if (hadLegacy) {
@@ -116,19 +109,158 @@ class AgentPreferences(context: Context) {
         set(value) { store.edit().putInt("maxProactiveNudgesPerHour", value.coerceIn(1, 12)).apply(); notifyChanged() }
     var networkMode: String
         get() = store.getString("networkMode", "OFFLINE_ONLY") ?: "OFFLINE_ONLY"
-        set(value) { store.edit().putString("networkMode", value).apply(); notifyChanged() }
+        set(value) {
+            if (networkMode == value) return
+            store.edit().putString("networkMode", value).apply()
+            onNetworkPolicyChanged?.invoke()
+            notifyChanged()
+        }
     var allowlistedHostsRaw: String
         get() = store.getString("allowlistedHosts", "").orEmpty()
-        set(value) { store.edit().putString("allowlistedHosts", value).apply(); notifyChanged() }
+        set(value) {
+            if (allowlistedHostsRaw == value) return
+            store.edit().putString("allowlistedHosts", value).apply()
+            onNetworkPolicyChanged?.invoke()
+            notifyChanged()
+        }
     var remoteLlmEndpoint: String
         get() = store.getString("remoteLlmEndpoint", "").orEmpty()
-        set(value) { store.edit().putString("remoteLlmEndpoint", value).apply(); notifyChanged() }
+        set(value) = synchronized(credentialLock) {
+            val endpoint = runCatching { java.net.URI(value.trim()) }.getOrNull()
+            val safe = endpoint?.takeIf {
+                it.host != null && it.rawAuthority?.contains('@') != true && it.rawUserInfo == null &&
+                    it.rawFragment == null && it.rawQuery == null && it.scheme in setOf("https", "http")
+            }?.toString().orEmpty()
+            if (remoteLlmEndpoint == safe) return@synchronized
+            store.edit().putString("remoteLlmEndpoint", safe).apply()
+            onNetworkPolicyChanged?.invoke()
+            notifyChanged()
+        }
     var remoteLlmModel: String
         get() = store.getString("remoteLlmModel", "llama3.2") ?: "llama3.2"
         set(value) { store.edit().putString("remoteLlmModel", value).apply(); notifyChanged() }
-    var remoteLlmApiKey: String
-        get() = ApiKeyVault.unseal(store.getString("remoteLlmApiKey", "").orEmpty())
-        set(value) { store.edit().putString("remoteLlmApiKey", ApiKeyVault.seal(value)).apply(); notifyChanged() }
+    private fun lanOrigin(url: String): String? {
+        val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase(java.util.Locale.ROOT) ?: return null
+        val scheme = uri.scheme?.lowercase(java.util.Locale.ROOT) ?: return null
+        if (scheme !in setOf("https", "http") || uri.rawUserInfo != null || uri.rawQuery != null ||
+            uri.rawFragment != null || uri.port !in -1..65535 || uri.port == 0) return null
+        val port = uri.port.takeIf { it != -1 } ?: if (scheme == "https") 443 else 80
+        return "$scheme://$host:$port"
+    }
+
+    internal val remoteLlmCredentialStatus: ApiKeyVault.Status
+        get() = synchronized(credentialLock) {
+            if (legacyCleanupFailed) return@synchronized ApiKeyVault.Status.UNAVAILABLE
+            val status = vault.status(lanCredential)
+            val origin = lanOrigin(remoteLlmEndpoint)
+            if (status == ApiKeyVault.Status.STORED &&
+                (origin == null || origin != credentialPreferences.getString("lanCredentialOrigin", null))) {
+                ApiKeyVault.Status.UNAVAILABLE
+            } else status
+        }
+
+    internal fun readRemoteLlmApiKey(requestUrl: String): String = synchronized(credentialLock) {
+        try {
+            if (remoteLlmCredentialStatus == ApiKeyVault.Status.EMPTY) return@synchronized ""
+            val savedOrigin = credentialPreferences.getString("lanCredentialOrigin", null)
+            if (savedOrigin == null || lanOrigin(requestUrl) != savedOrigin ||
+                remoteLlmCredentialStatus == ApiKeyVault.Status.UNAVAILABLE) {
+                throw CredentialUnavailable()
+            }
+            vault.read(lanCredential)
+        } catch (error: CredentialUnavailable) {
+            notifyChanged()
+            throw error
+        }
+    }
+    internal fun saveRemoteLlmApiKey(key: String): Boolean = synchronized(credentialLock) {
+        if (legacyCleanupFailed) return@synchronized false
+        val origin = lanOrigin(remoteLlmEndpoint)
+        if (key.isNotBlank() && origin?.startsWith("https://") != true) return@synchronized false
+        val saved = vault.set(lanCredential, key) && credentialPreferences.edit()
+            .putString("lanCredentialOrigin", origin.takeUnless { key.isBlank() }).commit()
+        if (!saved && vault.status(lanCredential) == ApiKeyVault.Status.STORED) vault.set(lanCredential, "")
+        onNetworkPolicyChanged?.invoke()
+        notifyChanged()
+        saved
+    }
+
+    internal val geminiConsent get() = store.getBoolean("geminiConsentV1", false)
+    internal val geminiFallbackEnabled get() = store.getBoolean("geminiFallback", false)
+    internal val geminiLearningEnabled get() = store.getBoolean("geminiLearning", false)
+    internal val geminiOffline get() = store.getBoolean("geminiOffline", false)
+    internal val geminiModel get() = GeminiModel.entries.firstOrNull { it.name == store.getString("geminiModel", "") }
+        ?: GeminiModel.HYDROGEN
+    internal val geminiReasoning get() = GeminiReasoningMode.entries.firstOrNull { it.name == store.getString("geminiReasoning", "") }
+        ?: GeminiReasoningMode.ADAPTIVE
+    internal val geminiDailyLimit get() = store.getInt("geminiDailyLimit", 20).coerceIn(1, 100)
+    internal val geminiCredentialStatus get() = geminiVault.status(geminiCredential)
+
+    internal fun setGeminiConsent(value: Boolean) {
+        if (geminiConsent == value) return
+        store.edit().putBoolean("geminiConsentV1", value).apply()
+        onNetworkPolicyChanged?.invoke()
+        notifyChanged()
+    }
+
+    internal fun setGeminiFallback(value: Boolean) {
+        store.edit().putBoolean("geminiFallback", value).apply()
+        notifyChanged()
+    }
+
+    internal fun setGeminiLearning(value: Boolean) {
+        store.edit().putBoolean("geminiLearning", value).apply()
+        notifyChanged()
+    }
+
+    internal fun setGeminiOffline(value: Boolean) {
+        if (geminiOffline == value) return
+        store.edit().putBoolean("geminiOffline", value).apply()
+        onNetworkPolicyChanged?.invoke()
+        notifyChanged()
+    }
+
+    internal fun setGeminiModel(value: GeminiModel) {
+        if (geminiModel == value) return
+        store.edit().putString("geminiModel", value.name).apply()
+        onNetworkPolicyChanged?.invoke()
+        notifyChanged()
+    }
+
+    internal fun setGeminiReasoning(value: GeminiReasoningMode) {
+        store.edit().putString("geminiReasoning", value.name).apply()
+        notifyChanged()
+    }
+
+    internal fun setGeminiDailyLimit(value: Int) {
+        store.edit().putInt("geminiDailyLimit", value.coerceIn(1, 100)).apply()
+        notifyChanged()
+    }
+
+    internal fun geminiUsageSummary() = GeminiUsageSummary.decode(store.getString("geminiUsageV1", "").orEmpty())
+
+    internal fun saveGeminiUsageSummary(summary: GeminiUsageSummary, durable: Boolean): Boolean {
+        val editor = store.edit().putString("geminiUsageV1", summary.encode())
+        if (durable) return editor.commit()
+        editor.apply()
+        return true
+    }
+
+    internal fun readGeminiApiKey(): String = try {
+        geminiVault.read(geminiCredential)
+    } catch (error: CredentialUnavailable) {
+        notifyChanged()
+        throw error
+    }
+
+    internal fun saveGeminiApiKey(key: String): Boolean {
+        if (key.trim().let { it.length > 160 || it.any { ch -> ch.code !in 33..126 } }) return false
+        val saved = geminiVault.set(geminiCredential, key)
+        onNetworkPolicyChanged?.invoke()
+        notifyChanged()
+        return saved
+    }
     var remoteLlmTimeoutSec: Int
         get() = store.getInt("remoteLlmTimeoutSec", 15).coerceIn(5, 60)
         set(value) { store.edit().putInt("remoteLlmTimeoutSec", value.coerceIn(5, 60)).apply(); notifyChanged() }
@@ -145,8 +277,15 @@ class AgentPreferences(context: Context) {
         get() = store.getBoolean("voiceDiagnostics", false)
         set(value) { store.edit().putBoolean("voiceDiagnostics", value).apply(); notifyChanged() }
     var commandStartMs: Long
-        get() = store.getLong("commandStartMs", 10000).coerceIn(5000, 20000)
-        set(value) { store.edit().putLong("commandStartMs", value.coerceIn(5000, 20000)).apply(); notifyChanged() }
+        get() = VoiceTurnPolicy.commandStart(store.getLong("commandStartMs", VoiceTurnPolicy.DEFAULT_COMMAND_START_MS))
+        set(value) { store.edit().putLong("commandStartMs", VoiceTurnPolicy.commandStart(value)).apply(); notifyChanged() }
+
+    internal var clarificationStartMs: Long
+        get() = VoiceTurnPolicy.clarificationStart(store.getLong("clarificationStartMs", VoiceTurnPolicy.DEFAULT_CLARIFICATION_START_MS))
+        set(value) { store.edit().putLong("clarificationStartMs", VoiceTurnPolicy.clarificationStart(value)).apply(); notifyChanged() }
+
+    internal fun voiceStartWindow(awaitingClarification: Boolean): Long =
+        VoiceTurnPolicy.window(commandStartMs, clarificationStartMs, awaitingClarification)
     var fuzzyEnabled: Boolean
         get() = store.getBoolean("fuzzyEnabled", true)
         set(value) { store.edit().putBoolean("fuzzyEnabled", value).apply(); notifyChanged() }

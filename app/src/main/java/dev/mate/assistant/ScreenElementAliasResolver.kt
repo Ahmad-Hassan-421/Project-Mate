@@ -22,5 +22,16 @@ internal class ScreenElementAliasResolver(private val context: Context) {
         return true
     }
     fun clear() { store.edit().clear().apply() }
+    fun storedAliases(): Map<String, List<String>> = store.all.mapNotNull { (key, value) ->
+        val aliases = (value as? Set<*>)?.filterIsInstance<String>()?.sorted().orEmpty()
+        if (aliases.isEmpty()) null else key to aliases
+    }.toMap()
+
+    fun removeStoredAlias(key: String, alias: String) {
+        val remaining = store.getStringSet(key, emptySet()).orEmpty() - alias
+        val editor = store.edit()
+        if (remaining.isEmpty()) editor.remove(key) else editor.putStringSet(key, remaining)
+        editor.apply()
+    }
     fun remove(element: ScreenElement) { key(element)?.let { store.edit().remove(it).apply() } }
 }
