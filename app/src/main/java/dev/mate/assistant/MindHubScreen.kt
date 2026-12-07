@@ -3,6 +3,7 @@ package dev.mate.assistant
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -114,33 +115,39 @@ internal fun MindHubScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(
-                "Memory (${memories.size + lessons.size})",
-                "Quiet Guard",
-                "Tools & Privacy"
-            ).forEachIndexed { i, label ->
-                FilterChip(
-                    selected = segment == i,
-                    onClick = { segment = i; if (i != 2) toolsSubPage = "Overview" },
-                    label = { Text(label) },
-                    modifier = Modifier.testTag("mind_segment_$i")
-                )
-            }
-        }
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        DotSegmentedBar(
+            labels = listOf("Memory", "Quiet Guard", "Tools"),
+            selectedIndex = segment,
+            onSelect = { segment = it; if (it != 2) toolsSubPage = "Overview" },
+            tagPrefix = "mind_segment"
+        )
 
         when (segment) {
             0 -> {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(noteDraft, { noteDraft = it.take(300) }, label = { Text("Quick note / memory") }, modifier = Modifier.weight(1f), singleLine = true)
-                    Button(enabled = noteDraft.isNotBlank(), onClick = {
-                        val txt = noteDraft.trim(); noteDraft = ""
-                        scope.launch {
-                            dao.insertNote(NoteEntity(content = txt))
-                            app.memoryEngine.remember("NOTE", txt, importanceScore = 0.8f)
-                        }
-                    }) { Text("Save") }
+                DotSurfaceCard {
+                    Text("Add Memory Note", style = MaterialTheme.typography.titleSmall, color = MateCyan)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = noteDraft,
+                            onValueChange = { noteDraft = it.take(300) },
+                            label = { Text("Note or memory") },
+                            placeholder = { Text("Capture a detail, preference, or reminder...") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                        Button(
+                            enabled = noteDraft.isNotBlank(),
+                            shape = RoundedCornerShape(12.dp),
+                            onClick = {
+                                val txt = noteDraft.trim(); noteDraft = ""
+                                scope.launch {
+                                    dao.insertNote(NoteEntity(content = txt))
+                                    app.memoryEngine.remember("NOTE", txt, importanceScore = 0.8f)
+                                }
+                            }
+                        ) { Text("Save") }
+                    }
                 }
                 if (lessons.isNotEmpty() || memories.isNotEmpty()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -156,8 +163,8 @@ internal fun MindHubScreen(
                     if (commitments.isNotEmpty()) {
                         item { Text("Commitments (${commitments.size})", style = MaterialTheme.typography.titleSmall, color = MateCyan) }
                         items(commitments, key = { "m_com_${it.id}" }) { c ->
-                            Card(Modifier.fillMaxWidth()) {
-                                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            DotSurfaceCard {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text(if (privacy) "Commitment" else c.title, style = MaterialTheme.typography.titleSmall)
                                         Text(c.status, style = MaterialTheme.typography.labelSmall)
@@ -175,8 +182,8 @@ internal fun MindHubScreen(
                     if (memories.isNotEmpty()) {
                         item { Text("Vector Memory (${memories.size})", style = MaterialTheme.typography.titleSmall, color = MateCyan) }
                         items(memories, key = { "m_vec_${it.id}" }) { mem ->
-                            Card(Modifier.fillMaxWidth()) {
-                                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            DotSurfaceCard {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text("${mem.type} · ${"%.2f".format(mem.importanceScore)}", style = MaterialTheme.typography.labelMedium, color = MateCyan)
                                         if (!privacy) Text(mem.content, style = MaterialTheme.typography.bodySmall)
@@ -191,8 +198,8 @@ internal fun MindHubScreen(
                     if (notes.isNotEmpty()) {
                         item { Text("Notes (${notes.size})", style = MaterialTheme.typography.titleSmall, color = MateCyan) }
                         items(notes, key = { "m_note_${it.id}" }) { n ->
-                            Card(Modifier.fillMaxWidth()) {
-                                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            DotSurfaceCard {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     Text(if (privacy) "Saved note" else n.content, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                                     TextButton(onClick = {
                                         confirmData("Delete saved note?", "Remove this note and its indexed memory copy.", "Delete note") {
@@ -207,8 +214,8 @@ internal fun MindHubScreen(
                     if (lessons.isNotEmpty()) {
                         item { Text("Auton 2.0 Lessons (${lessons.size})", style = MaterialTheme.typography.titleSmall, color = MateCyan) }
                         items(lessons, key = { "m_les_${it.id}" }) { lesson ->
-                            Card(Modifier.fillMaxWidth()) {
-                                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            DotSurfaceCard {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text(if (privacy) "Auton lesson" else "${lesson.kind} · ${lesson.patternKey}", style = MaterialTheme.typography.titleSmall)
                                         if (!privacy) Text(
@@ -228,7 +235,12 @@ internal fun MindHubScreen(
                         }
                     }
                     if (commitments.isEmpty() && memories.isEmpty() && notes.isEmpty() && lessons.isEmpty()) {
-                        item { Text("Mate learns vector memories, commitments, notes, and lessons privately on-device.") }
+                        item {
+                            DotSurfaceCard {
+                                Text("Memory is clear", style = MaterialTheme.typography.titleSmall)
+                                Text("Mate learns vector memories, commitments, notes, and lessons privately on this device.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                     }
                 }
             }
@@ -245,8 +257,7 @@ internal fun MindHubScreen(
                     val toolCount = app.auton.toolRegistry.all().size
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         item {
-                            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DotSurfaceCard {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -287,27 +298,23 @@ internal fun MindHubScreen(
                                             }
                                         }
                                     }
-                                }
                             }
                         }
                         item {
-                            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            DotSurfaceCard {
                                     Text("Runtime & Model Health", style = MaterialTheme.typography.titleSmall, color = MateCyan)
                                     Text("Device: $resHealth", style = MaterialTheme.typography.bodySmall)
                                     Text("Network Gate: $netBadge", style = MaterialTheme.typography.bodySmall)
                                     Text("Local SLM: $slmStatus", style = MaterialTheme.typography.bodySmall)
                                     Text("Embedder: $embStatus", style = MaterialTheme.typography.bodySmall)
                                     Text("Registered Capabilities: $toolCount tools · Trust Rules: ${trustRules.size}", style = MaterialTheme.typography.bodySmall)
-                                }
                             }
                         }
                         item {
                             GeminiBrainSettings(app, lessons.count { it.kind == AutonReasoner.KIND_GEMINI_PHRASE })
                         }
                         item {
-                            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DotSurfaceCard {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                                         Text("LAN / OpenAI-Compat LLM", style = MaterialTheme.typography.titleSmall, color = MateCyan)
                                         Text(
@@ -317,7 +324,7 @@ internal fun MindHubScreen(
                                         )
                                     }
                                     Text(
-                                        "Ask cloud AI sends that question to the configured server. Local context stays on Mate.",
+                                        "Private inference endpoint for “Ask cloud AI” queries. Command middleman uses Gemini Brain above.",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -351,21 +358,24 @@ internal fun MindHubScreen(
                                     OutlinedTextField(
                                         value = lanUrlDraft,
                                         onValueChange = { lanUrlDraft = it.take(200); app.preferences.remoteLlmEndpoint = it.trim() },
-                                        label = { Text("Base URL (e.g. http://192.168.x.x:11434/v1)") },
+                                        label = { Text("Server Base URL") },
+                                        placeholder = { Text("http://192.168.1.100:11434/v1") },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth().testTag("lan_llm_url")
                                     )
                                     OutlinedTextField(
                                         value = lanModelDraft,
                                         onValueChange = { lanModelDraft = it.take(80); app.preferences.remoteLlmModel = it.trim() },
-                                        label = { Text("Model ID (e.g. llama3.2)") },
+                                        label = { Text("Model identifier") },
+                                        placeholder = { Text("llama3.2 or gpt-4o-mini") },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                     OutlinedTextField(
                                         value = lanKeyDraft,
                                         onValueChange = { lanKeyDraft = it.take(512) },
-                                        label = { Text("API key") },
+                                        label = { Text("Bearer API key (optional)") },
+                                        placeholder = { Text("sk-... for authenticated endpoints") },
                                         visualTransformation = PasswordVisualTransformation(),
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                                         singleLine = true,
@@ -432,12 +442,10 @@ internal fun MindHubScreen(
                                             color = if (h.ok) MateMint else MateAmber
                                         )
                                     }
-                                }
                             }
                         }
                         item {
-                            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DotSurfaceCard {
                                     Text("Encrypted Brain Backup (.matebackup)", style = MaterialTheme.typography.titleSmall, color = MateCyan)
                                     Text(
                                         "Export or restore memories, commitments, missions, trust rules, notes, routines, aliases, and Quiet Guard with AES-256-GCM.",
@@ -474,7 +482,6 @@ internal fun MindHubScreen(
                                         }
                                     }
                                     Text("Cross-device sync and remote compute are planned for a future version.", style = MaterialTheme.typography.bodySmall)
-                                }
                             }
                         }
                         item {
@@ -608,10 +615,16 @@ private fun safeBackupError(error: Exception): String = when (error) {
 
 @Composable
 private fun MindTile(title: String, subtitle: String, onClick: () -> Unit) {
-    Card(onClick = onClick, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall)
+    Card(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MateSlate),
+        border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.14f))
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = MateCyan)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

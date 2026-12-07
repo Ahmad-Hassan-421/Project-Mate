@@ -7,6 +7,8 @@ import dev.mate.dag.*
 import dev.mate.tools.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import java.util.UUID
 
@@ -112,10 +114,24 @@ class ActionOrchestrator(private val app: MateApp) {
     private var running: Job? = null
     @Volatile private var cancelling = false
     private var pending: PendingInput? = null
-    private data class GeminiOffer(
-        val review: GeminiRoute.Review, val thread: String, val expires: Long, val policyRevision: Long
+    internal data class GeminiOffer(
+        val review: GeminiRoute.Review,
+        val thread: String,
+        val expires: Long,
+        val policyRevision: Long,
+        val originalCommand: String = ""
     )
     private var geminiOffer: GeminiOffer? = null
+    private val _pendingGeminiOffer = MutableStateFlow<GeminiOffer?>(null)
+    internal val pendingGeminiOffer: StateFlow<GeminiOffer?> = _pendingGeminiOffer.asStateFlow()
+
+    private fun setGeminiOffer(offer: GeminiOffer?) {
+        geminiOffer = offer
+        _pendingGeminiOffer.value = offer
+    }
+
+    internal fun dismissGeminiOffer() = setGeminiOffer(null)
+
     private var pausedDagGraphId: String? = null
     @Volatile private var runningScheduled = false
     private var appChoices = emptyList<LaunchableApp>()
@@ -160,7 +176,7 @@ class ActionOrchestrator(private val app: MateApp) {
         lastRead = ""
         readingSource = ""
         app.reader.clearPrivateState()
-        geminiOffer = null
+        setGeminiOffer(null)
         app.diagnostics.clearPrivateState()
         MateControls.active?.clearPendingReview()
         MateControls.active?.contextualTasks?.forgetEdit()
@@ -173,7 +189,7 @@ class ActionOrchestrator(private val app: MateApp) {
         preview = ""
         plan = ""
         pending = null
-        geminiOffer = null
+        setGeminiOffer(null)
         lastClarificationAt = null
         pausedDagGraphId = null
         appChoices = emptyList()
@@ -274,7 +290,7 @@ class ActionOrchestrator(private val app: MateApp) {
                     memoryThread = thread
                 }
                 lastClarificationAt = null
-                val offer = geminiOffer.also { geminiOffer = null }
+                val offer = geminiOffer.also { setGeminiOffer(null) }
                 val reviewed = if (AutonReasoner.normalizePattern(wakeCommand(raw) ?: raw) == "run suggested command") {
                     val valid = offer?.takeIf { it.thread == thread && it.expires > android.os.SystemClock.elapsedRealtime() &&
                         it.policyRevision == app.network.policyRevision && app.network.geminiPermitted() }
@@ -308,6 +324,7 @@ class ActionOrchestrator(private val app: MateApp) {
                 currentRequest = requestId
                 val isPayload = awaitingInput || reviewed != null
                 var stagedGemini = false
+                var geminiUiVisible = false
                 var interpretationProvider = autonPlan.thought.provider
                 val displayCommand = when {
                     preferences.privacyMode || isPayload -> "User-directed ${parsed.javaClass.simpleName}"
@@ -382,25 +399,48 @@ class ActionOrchestrator(private val app: MateApp) {
                             }
                             if (assistance is GeminiRoute.Review && revision == app.network.policyRevision && app.network.geminiPermitted()) {
                                 stagedGemini = true
+                                geminiUiVisible = true
                                 interpretationProvider = InterpretationProvider.GEMINI
-                                val proposal = GeminiOffer(assistance, thread, android.os.SystemClock.elapsedRealtime() + 30_000L, revision)
-                                geminiOffer = proposal
+                                val proposal = GeminiOffer(
+                                    review = assistance,
+                                    thread = thread,
+                                    expires = android.os.SystemClock.elapsedRealtime() + 90_000L,
+                                    policyRevision = revision,
+                                    originalCommand = if (preferences.privacyMode) "" else raw.take(160)
+                                )
+                                setGeminiOffer(proposal)
                                 lifetime.launch {
-                                    delay(30_000L)
-                                    if (geminiOffer === proposal) geminiOffer = null
+                                    delay(90_000L)
+                                    if (geminiOffer === proposal) setGeminiOffer(null)
                                 }
-                                Reply("Gemini suggested ${assistance.description}. Say or type ‘Run suggested command’ to continue.", ExecutionOutcome.NEEDS_CLARIFICATION)
+                                Reply("Gemini suggested ${assistance.description}. Tap Run Plan or say ‘Run suggested command’ to continue.", ExecutionOutcome.NEEDS_CLARIFICATION)
                             } else if (assistance is GeminiRoute.Clarify && revision == app.network.policyRevision && app.network.geminiPermitted()) {
+                                geminiUiVisible = true
                                 interpretationProvider = InterpretationProvider.GEMINI
                                 Reply(assistance.question, ExecutionOutcome.NEEDS_CLARIFICATION)
-                            } else if (assistance != GeminiRoute.Local) {
-                                val question = (parsed as? AgentCommand.Clarify)?.question
-                                    ?: "I couldn’t identify a supported action. Please rephrase the command."
-                                Reply(question, ExecutionOutcome.NEEDS_CLARIFICATION)
-                            } else if (resolved !== parsed || autonPlan.tier == 1) {
-                                perform(context, resolved, requestId, fromVoice, thread)
                             } else {
-                                performPlan(context, autonPlan, requestId, fromVoice, thread)
+                                val localReply = if (resolved !== parsed || autonPlan.tier == 1) {
+                                    perform(context, resolved, requestId, fromVoice, thread)
+                                } else {
+                                    performPlan(context, autonPlan, requestId, fromVoice, thread)
+                                }
+                                if (assistance is GeminiRoute.Unavailable) {
+                                    app.diagnostics.note("Gemini fallback unavailable (${assistance.reason}); ran Tier-2 local")
+                                    val stillFailed = !localReply.completed && !localReply.outcome.dispatched &&
+                                        localReply.outcome !in setOf(
+                                            ExecutionOutcome.SCHEDULED,
+                                            ExecutionOutcome.AWAITING_APPROVAL,
+                                            ExecutionOutcome.PAUSED_UNLOCK,
+                                            ExecutionOutcome.WAITING_PERMISSIONS,
+                                            ExecutionOutcome.WAITING_FOREGROUND,
+                                            ExecutionOutcome.WAITING_NETWORK,
+                                            ExecutionOutcome.NEEDS_INPUT
+                                        )
+                                    if (stillFailed) {
+                                        geminiUiVisible = true
+                                        localReply.copy(body = "${localReply.body} (Gemini unavailable: ${assistance.reason})")
+                                    } else localReply
+                                } else localReply
                             }
                         }
                         val pausedId = pausedDagGraphId
@@ -428,7 +468,7 @@ class ActionOrchestrator(private val app: MateApp) {
                         memory.recordCommandResult(parsed, outcome, System.currentTimeMillis())
                     }
                     val status = outcome.label
-                    dao.finish(requestId, if (result.body == WAITING) WAITING else if(preferences.privacyMode || reviewed != null || stagedGemini || parsed is AgentCommand.Communicate || parsed is AgentCommand.Utility || parsed is AgentCommand.Select || parsed is AgentCommand.ReadFrom || parsed is AgentCommand.ReadChoice || parsed is AgentCommand.AppSearch || parsed is AgentCommand.ElementAction || parsed is AgentCommand.Explore || parsed is AgentCommand.Unknown || (parsed is AgentCommand.Compound && privatePayload(parsed))) "Screen task: $status." else if (parsed in listOf(AgentCommand.Read, AgentCommand.ReadMore, AgentCommand.Repeat) || (readingLines.isNotEmpty() && result.body.startsWith(readingSource))) "Read available screen response." else result.body,
+                    dao.finish(requestId, if (result.body == WAITING) WAITING else if(preferences.privacyMode || reviewed != null || (!geminiUiVisible && (stagedGemini || parsed is AgentCommand.Communicate || parsed is AgentCommand.Utility || parsed is AgentCommand.Select || parsed is AgentCommand.ReadFrom || parsed is AgentCommand.ReadChoice || parsed is AgentCommand.AppSearch || parsed is AgentCommand.ElementAction || parsed is AgentCommand.Explore || parsed is AgentCommand.Unknown || (parsed is AgentCommand.Compound && privatePayload(parsed))))) "Screen task: $status." else if (parsed in listOf(AgentCommand.Read, AgentCommand.ReadMore, AgentCommand.Repeat) || (readingLines.isNotEmpty() && result.body.startsWith(readingSource))) "Read available screen response." else result.body,
                         outcome.verified, status, MateControls.active?.currentPackage().orEmpty())
                     if (outcome == ExecutionOutcome.FAILED) app.diagnostics.fail(if (preferences.privacyMode || privatePayload(parsed)) safeFailure(parsed, result.body) else result.body)
                     if (reviewed != null && outcome.verified) {

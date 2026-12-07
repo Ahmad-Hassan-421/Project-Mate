@@ -269,6 +269,50 @@ class GeminiBrainTest {
         assertTrue(phases.isEmpty())
     }
 
+    @Test fun unquotedVoiceLiteralsAndExpandedToolsStaySafeAndWorkCleanly() = runBlocking {
+        val allTools = available + setOf("device.media", "device.clock", "tasks.note", "calc.offline", "comms.notifications", "ui.navigate")
+        val calls = mutableListOf<HttpRequestSpec>()
+
+        val whatsappRoute = CommandUnderstandingRouter(
+            GeminiRestClient({ req -> calls += req; envelope(proposal(listOf(node(
+                tool = "comms.whatsapp",
+                arguments = mapOf("recipient_ref" to "ref_1", "text_ref" to "ref_2")
+            )))) }, { "fixture-key" }, { true }),
+            { true }, { false }, { allTools }, { true }
+        ).route("Could you message Arden Gray saying I will reach soon via whatsapp", unknown) as GeminiRoute.Review
+
+        val body = calls.single().body.orEmpty()
+        assertTrue(body.contains("ref_1 saying ref_2"))
+        assertFalse(body.contains("Arden"))
+        assertFalse(body.contains("reach soon"))
+        assertEquals(AgentCommand.Communicate(CommunicationKind.Message, "Arden Gray", "I will reach soon", CommunicationPolicy.whatsappPackage), whatsappRoute.command)
+
+        // Control words still block unquoted commands
+        assertEquals(GeminiRoute.Local, CommandUnderstandingRouter(
+            GeminiRestClient({ envelope(proposal(listOf(node()))) }, { "fixture-key" }, { true }),
+            { true }, { false }, { allTools }, { true }
+        ).route("Take a note with my bank password now", unknown))
+
+        // Timer + Note + Broadened phrase learning
+        val timerRoute = CommandUnderstandingRouter(
+            GeminiRestClient({ envelope(proposal(listOf(node(
+                tool = "device.clock",
+                arguments = mapOf("action" to "set_timer", "time_ref" to "ref_1")
+            )))) }, { "fixture-key" }, { true }),
+            { true }, { false }, { allTools }, { true }
+        ).route("Set a timer for 10 minutes", unknown) as GeminiRoute.Review
+        assertEquals(AgentCommand.DeviceControl("set_timer", "10 minutes"), timerRoute.command)
+
+        val learnVolume = CommandUnderstandingRouter(
+            GeminiRestClient({ envelope(proposal(listOf(node(
+                tool = "device.volume",
+                arguments = mapOf("action" to "up")
+            )), pattern = "crank the sound up")) }, { "fixture-key" }, { true }),
+            { true }, { false }, { allTools + "device.volume" }, { true }
+        ).route("Crank the sound up", unknown) as GeminiRoute.Review
+        assertEquals("crank the sound up" to "volume up", learnVolume.learning)
+    }
+
     private fun router(send: suspend (HttpRequestSpec) -> HttpResponseSpec, enabled: () -> Boolean = { true },
         fallback: () -> Boolean = { false }) = CommandUnderstandingRouter(GeminiRestClient(send, { "fixture-key" }, enabled),
         enabled, fallback, { available }, { true })

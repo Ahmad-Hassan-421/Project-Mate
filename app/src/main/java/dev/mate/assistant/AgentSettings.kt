@@ -129,7 +129,8 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
                 OutlinedTextField(
                     value = ruleScopeDraft,
                     onValueChange = { ruleScopeDraft = it.take(60) },
-                    label = { Text("Recipient or *") },
+                    label = { Text("Scope pattern") },
+                    placeholder = { Text("Recipient name or * for any") },
                     modifier = Modifier.weight(1f),
                     singleLine = true
                 )
@@ -204,7 +205,14 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
                 Text("Privacy Mode unconditionally blocks all outbound network requests.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(hostDraft, { hostDraft = it.take(120) }, label = { Text("Allowlist host") }, modifier = Modifier.weight(1f), singleLine = true)
+                OutlinedTextField(
+                    hostDraft,
+                    { hostDraft = it.take(120) },
+                    label = { Text("HTTPS host") },
+                    placeholder = { Text("generativelanguage.googleapis.com") },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true
+                )
                 Button(enabled = hostDraft.isNotBlank(), onClick = {
                     app.network.addAllowlistedHost(hostDraft)
                     hostDraft = ""
@@ -217,10 +225,31 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
                     TextButton(onClick = { app.network.removeAllowlistedHost(h) }) { Text("Remove") }
                 }
             }
-            OutlinedTextField(llmUrlDraft, { llmUrlDraft = it.take(200); prefs.remoteLlmEndpoint = it.trim() }, label = { Text("LAN / OpenAI-compat LLM URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-            OutlinedTextField(llmModelDraft, { llmModelDraft = it.take(80); prefs.remoteLlmModel = it.trim() }, label = { Text("Remote model name") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            OutlinedTextField(
+                llmUrlDraft,
+                { llmUrlDraft = it.take(200); prefs.remoteLlmEndpoint = it.trim() },
+                label = { Text("LAN / OpenAI-compatible URL") },
+                placeholder = { Text("http://192.168.1.100:11434/v1") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            OutlinedTextField(
+                llmModelDraft,
+                { llmModelDraft = it.take(80); prefs.remoteLlmModel = it.trim() },
+                label = { Text("Model identifier") },
+                placeholder = { Text("llama3.2 or gpt-4o-mini") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(mcpUrlDraft, { mcpUrlDraft = it.take(200) }, label = { Text("MCP server URL") }, modifier = Modifier.weight(1f), singleLine = true)
+                OutlinedTextField(
+                    mcpUrlDraft,
+                    { mcpUrlDraft = it.take(200) },
+                    label = { Text("MCP server endpoint") },
+                    placeholder = { Text("http://192.168.1.100:3000/mcp") },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true
+                )
                 Button(enabled = mcpUrlDraft.isNotBlank() && !privacyOn, onClick = {
                     val url = mcpUrlDraft.trim()
                     scope.launch {
@@ -248,11 +277,9 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
 
 @Composable
 private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(title, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleLarge)
-            content()
-        }
+    DotSurfaceCard {
+        Text(title, color = MateCyan, style = MaterialTheme.typography.titleMedium)
+        content()
     }
 }
 

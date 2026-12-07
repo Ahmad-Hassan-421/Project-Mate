@@ -321,8 +321,9 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                 "Features" -> FeaturesScreen { destination = "Settings" }
                 else -> {
                     val messages = rows.filter { it.threadId == thread }
+                    val pendingGemini by app.orchestrator.pendingGeminiOffer.collectAsState()
                     val list = rememberLazyListState()
-                    LaunchedEffect(messages.size, thread) { if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex) }
+                    LaunchedEffect(messages.size, thread, pendingGemini) { if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex) }
 
                     DagProgressBanner(graphsList)
 
@@ -334,6 +335,16 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                     ) {
                         items(briefings.take(1), key = { "br_${it.id}" }) { brief ->
                             BriefingPulseCard(brief) { scope.launch { dao.dismissBriefing(brief.id) } }
+                        }
+                        pendingGemini?.takeIf { it.thread == thread && !app.preferences.privacyMode }?.let { offer ->
+                            item(key = "gem_offer_${offer.expires}") {
+                                GeminiProposalCard(
+                                    offer = offer,
+                                    busy = busy,
+                                    onRun = { model.submit(activity, thread, "Run suggested command") {} },
+                                    onDismiss = { app.orchestrator.dismissGeminiOffer() }
+                                )
+                            }
                         }
                         items(pendingApprovals, key = { "ap_${it.id}" }) { req ->
                             InlineApprovalCard(
@@ -398,7 +409,7 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                                         "25% of 480" to "What is 25% of 480?",
                                         "Flashlight on" to "Turn on flashlight",
                                         "Show notifications" to "Read notifications",
-                                        "Message Mama at 3 pm" to "Open WhatsApp and message Mama hello at 3:00 pm"
+                                        "Remind in 10m" to "Remind me to check project status in 10 minutes"
                                     ).forEach { (label, prompt) ->
                                         Surface(
                                             onClick = { model.submit(activity, thread, prompt) {} },
@@ -485,6 +496,52 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GeminiProposalCard(
+    offer: ActionOrchestrator.GeminiOffer,
+    busy: Boolean,
+    onRun: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        color = MateSlate,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.32f)),
+        modifier = Modifier.fillMaxWidth().testTag("gemini_proposal_card")
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "GEMINI SUGGESTION · ${offer.review.model.name.replace('_', ' ')}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MateCyan,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Text(
+                offer.review.description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = onRun,
+                    enabled = !busy,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f).testTag("gemini_run_btn")
+                ) { Text("Run Plan", maxLines = 1) }
+                OutlinedButton(
+                    onClick = onDismiss,
+                    enabled = !busy,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("gemini_dismiss_btn")
+                ) { Text("Dismiss", maxLines = 1) }
             }
         }
     }

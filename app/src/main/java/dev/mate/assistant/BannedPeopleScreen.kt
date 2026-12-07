@@ -113,16 +113,12 @@ internal fun BannedPeopleScreen() {
         }
     }
 
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("Phone", "WhatsApp", "Records (${records.size})", "Controls").forEachIndexed { idx, label ->
-                FilterChip(
-                    selected = tab == idx,
-                    onClick = { tab = idx; pickingContacts = false; notice = "" },
-                    label = { Text(label) }
-                )
-            }
-        }
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        DotSegmentedBar(
+            labels = listOf("Phone", "WhatsApp", if (records.isNotEmpty()) "Records (${records.size})" else "Records", "Controls"),
+            selectedIndex = tab,
+            onSelect = { tab = it; pickingContacts = false; notice = "" }
+        )
 
         if (notice.isNotBlank()) {
             Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
@@ -186,6 +182,7 @@ internal fun BannedPeopleScreen() {
                     value = contactQuery,
                     onValueChange = { contactQuery = it },
                     label = { Text(if (isWa) "Search WhatsApp contacts" else "Search phone contacts") },
+                    placeholder = { Text("Contact name or phone number...") },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
@@ -247,7 +244,8 @@ internal fun BannedPeopleScreen() {
                 OutlinedTextField(
                     value = manualInput,
                     onValueChange = { manualInput = it.take(60) },
-                    label = { Text(if (isWa) "Exact contact name or full number" else "Full phone number") },
+                    label = { Text(if (isWa) "Contact name or number" else "Phone number") },
+                    placeholder = { Text(if (isWa) "Exact name or +1 555 014 8821" else "+1 555 014 8821") },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
@@ -269,23 +267,22 @@ internal fun BannedPeopleScreen() {
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (filtered.isEmpty()) {
                     item {
-                        Card(Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    if (isWa) "No banned WhatsApp contacts yet" else "No banned Phone numbers yet",
-                                    style = MaterialTheme.typography.titleSmall
-                                )
-                                Text(
-                                    "Choose a contact or enter a full number. Quiet Guard acts when it can verify the identity and the required controls are available.",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            }
+                        DotSurfaceCard {
+                            Text(
+                                if (isWa) "No banned WhatsApp contacts yet" else "No banned Phone numbers yet",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                "Choose a contact or enter a full number. Quiet Guard acts when it can verify the identity and the required controls are available.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
                 items(filtered, key = { it.id }) { person ->
-                    Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    DotSurfaceCard {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(if (privacy) "Blocked contact" else person.displayName, style = MaterialTheme.typography.titleMedium)
                                 if (!privacy && person.identifier != person.displayName) {
@@ -307,7 +304,7 @@ internal fun BannedPeopleScreen() {
             }
         } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Intercepted Calls & Muted Messages", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                Text("Intercepted Calls & Muted Messages", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = MateCyan)
                 if (records.isNotEmpty()) {
                     TextButton(onClick = { dataChange = DataChange("Clear Quiet Guard activity?",
                         "Remove recorded Quiet Guard calls and messages. Blocked entries stay active.", "Clear activity") { dao.clearBannedCallRecords() } }) { Text("Clear") }
@@ -315,19 +312,22 @@ internal fun BannedPeopleScreen() {
             }
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (records.isEmpty()) {
-                    item { Text("No banned call or message activity recorded yet.") }
+                    item {
+                        DotSurfaceCard {
+                            Text("No intercepted activity yet", style = MaterialTheme.typography.titleSmall)
+                            Text("Blocked calls and muted notifications will appear here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                 }
                 items(records, key = { it.id }) { rec ->
-                    Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(if (privacy) rec.source else "${rec.source} · ${rec.personLabel}", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                            Text(if (privacy) "Quiet Guard activity" else rec.actionTaken, style = MaterialTheme.typography.bodyMedium)
-                            val dur = if (rec.durationSec > 0) " · ${rec.durationSec}s" else ""
-                            val whenText = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(rec.createdAt))
-                            Text(if (privacy) whenText else "${rec.identifier}$dur · $whenText", style = MaterialTheme.typography.labelSmall)
-                            TextButton(onClick = { dataChange = DataChange("Delete Quiet Guard record?",
-                                "Remove this activity record. Its configured rule is retained.", "Delete record") { dao.deleteBannedCallRecord(rec.id) } }) { Text("Delete") }
-                        }
+                    DotSurfaceCard {
+                        Text(if (privacy) rec.source else "${rec.source} · ${rec.personLabel}", style = MaterialTheme.typography.titleSmall, color = MateCyan)
+                        Text(if (privacy) "Quiet Guard activity" else rec.actionTaken, style = MaterialTheme.typography.bodyMedium)
+                        val dur = if (rec.durationSec > 0) " · ${rec.durationSec}s" else ""
+                        val whenText = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(rec.createdAt))
+                        Text(if (privacy) whenText else "${rec.identifier}$dur · $whenText", style = MaterialTheme.typography.labelSmall)
+                        TextButton(onClick = { dataChange = DataChange("Delete Quiet Guard record?",
+                            "Remove this activity record. Its configured rule is retained.", "Delete record") { dao.deleteBannedCallRecord(rec.id) } }) { Text("Delete") }
                     }
                 }
             }

@@ -1,5 +1,6 @@
 package dev.mate.assistant
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -43,11 +44,21 @@ internal fun GeminiBrainSettings(app: MateApp, learnedCount: Int) {
     var keyFeedback by remember { mutableStateOf("") }
     var savingKey by remember { mutableStateOf(false) }
 
-    Card(Modifier.fillMaxWidth().testTag("gemini_brain_settings"), shape = RoundedCornerShape(16.dp)) {
+    Card(
+        Modifier.fillMaxWidth().testTag("gemini_brain_settings"),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MateSlate),
+        border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.16f))
+    ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text("Gemini Brain", style = MaterialTheme.typography.titleMedium, color = MateCyan)
+                    Text(
+                        "Command middleman · runs only when Mate needs clarification",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Text(status.label, style = MaterialTheme.typography.bodyMedium,
                         color = if (status == GeminiConnectionStatus.VERIFIED) MateMint else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.testTag("gemini_connection_status"))
@@ -105,7 +116,7 @@ internal fun GeminiBrainSettings(app: MateApp, learnedCount: Int) {
 
             HorizontalDivider()
             GeminiHeading("Intelligence")
-            Text("Mate tries local interpretation first.", style = MaterialTheme.typography.bodySmall)
+            Text("Mate runs local Tier-1/Tier-2 rules first and only asks Gemini when a command isn’t recognized.", style = MaterialTheme.typography.bodySmall)
             GeminiChips {
                 FilterChip(selected = !prefs.geminiOffline, onClick = { prefs.setGeminiOffline(false) },
                     label = { Text("Smart assistance · Recommended") })
@@ -133,11 +144,24 @@ internal fun GeminiBrainSettings(app: MateApp, learnedCount: Int) {
             Text("Network policy ${app.network.statusBadge()} · ${if (GeminiRestClient.HOST in app.network.allowlistedHosts()) "Gemini host allowed" else "Gemini host requires approval"}",
                 style = MaterialTheme.typography.bodySmall)
             if (prefs.geminiConsent && !prefs.privacyMode && !prefs.geminiOffline) {
-                if (app.network.currentMode() != NetworkMode.ALLOWLISTED_CONNECTORS) {
-                    Text("In Settings, set Network Mode to Allowlisted Connectors to permit Gemini.", style = MaterialTheme.typography.bodySmall)
-                }
-                if (GeminiRestClient.HOST !in app.network.allowlistedHosts()) {
-                    TextButton(onClick = { app.network.addAllowlistedHost(GeminiRestClient.HOST) }) { Text("Allow Gemini host") }
+                val needMode = app.network.currentMode() != NetworkMode.ALLOWLISTED_CONNECTORS
+                val needHost = GeminiRestClient.HOST !in app.network.allowlistedHosts()
+                if (needMode || needHost) {
+                    Text(
+                        "Gemini requires Allowlisted Connectors network mode with generativelanguage.googleapis.com approved.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MateAmber
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            if (needMode) prefs.networkMode = NetworkMode.ALLOWLISTED_CONNECTORS.name
+                            if (needHost) app.network.addAllowlistedHost(GeminiRestClient.HOST)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("gemini_quick_allow")
+                    ) {
+                        Text("Enable Allowlisted Mode & Allow Gemini")
+                    }
                 }
             }
             TextButton(onClick = { uriHandler.openUri(GEMINI_TERMS) }) { Text("Google Gemini API terms") }
@@ -177,9 +201,16 @@ internal fun GeminiBrainSettings(app: MateApp, learnedCount: Int) {
             onDismissRequest = { keyDialog = false },
             title = { Text("Gemini API key") },
             text = {
-                OutlinedTextField(value = draft, onValueChange = { draft = it.take(160) }, label = { Text("API key") },
-                    visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    singleLine = true, modifier = Modifier.fillMaxWidth().testTag("gemini_key_input"))
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it.take(160) },
+                    label = { Text("Google AI Studio API Key") },
+                    placeholder = { Text("AIzaSy... (encrypted locally on device)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("gemini_key_input")
+                )
             },
             confirmButton = {
                 TextButton(enabled = draft.isNotBlank() && !savingKey, onClick = {

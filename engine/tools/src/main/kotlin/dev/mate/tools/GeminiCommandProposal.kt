@@ -9,13 +9,21 @@ internal object GeminiCommandProposal {
     private val statuses = listOf("understood", "needs_clarification", "unsupported", "unable_to_interpret")
     private val tools = linkedMapOf(
         "facts.device_info" to "fact: battery, time, date",
+        "calc.offline" to "expression_ref: local math expression reference",
         "device.flashlight" to "action: on, off",
         "device.volume" to "action: up, down, mute",
+        "device.media" to "action: play, pause, next, prev",
+        "device.clock" to "action: set_timer or set_alarm; time_ref or text_ref: local timer duration or alarm time reference",
         "ui.navigate" to "action: home, back",
+        "ui.read" to "action: read, more, repeat",
+        "ui.search_in_app" to "text_ref: local search query reference",
         "app.launch" to "name_ref: app reference or calculator/clock",
-        "tasks.reminder" to "text_ref: quoted local reminder text, time_ref: local time reference if specified",
-        "ui.type" to "text_ref: quoted local text",
-        "comms.whatsapp" to "recipient_ref: local recipient reference, text_ref: quoted exact message"
+        "tasks.reminder" to "text_ref: local reminder text reference, time_ref: local time reference if specified",
+        "tasks.note" to "action: add, list, search, or delete; text_ref: local note content or query reference when needed",
+        "ui.type" to "text_ref: local text reference",
+        "comms.whatsapp" to "recipient_ref: local recipient reference, text_ref: local message text reference",
+        "comms.dial" to "recipient_ref: local contact or phone number reference",
+        "comms.notifications" to "action: read"
     )
 
     fun supportedTools(registeredTools: Set<String>): Set<String> = tools.keys.intersect(registeredTools)
@@ -45,7 +53,7 @@ internal object GeminiCommandProposal {
         val node = obj(linkedMapOf(
             "node_id" to str,
             "tool_id" to mapOf("type" to "string", "enum" to tools.keys.filter { it in registeredTools }),
-            "arguments" to obj(listOf("fact", "action", "name_ref", "text_ref", "recipient_ref", "time_ref").associateWith { str }, emptyList()),
+            "arguments" to obj(listOf("fact", "action", "name_ref", "text_ref", "recipient_ref", "time_ref", "expression_ref").associateWith { str }, emptyList()),
             "depends_on" to list(str, MAX_NODES - 1),
             "time_ref" to str,
             "constraints" to list(str + ("enum" to listOf("unlocked")), 1)
@@ -153,22 +161,37 @@ internal object GeminiCommandProposal {
             node.step.description + node.time?.let { " ($it)" }.orEmpty()
         }
         val learning = ordered.singleOrNull()?.step?.takeIf {
-            command == it.command && input.references.isEmpty() &&
-                (it.command is AgentCommand.Facts || it.command is AgentCommand.DeviceControl && it.command.kind.startsWith("flashlight_")) &&
+            command == it.command && input.references.isEmpty() && isSafelyLearnable(it.command) &&
                 pattern.isNotBlank() && AutonReasoner.normalizePattern(pattern) == AutonReasoner.normalizePattern(input.text)
         }?.let { AutonReasoner.normalizePattern(pattern) to it.canonical }
         return Validated.Plan(command, review, learning)
     }
 
+    private fun isSafelyLearnable(command: AgentCommand): Boolean = when (command) {
+        is AgentCommand.Facts -> true
+        is AgentCommand.Home, AgentCommand.Back -> true
+        is AgentCommand.Read, AgentCommand.ReadMore, AgentCommand.Repeat -> true
+        is AgentCommand.DeviceControl -> command.kind.startsWith("flashlight_") ||
+            command.kind.startsWith("volume_") || command.kind.startsWith("media_")
+        is AgentCommand.Notifications -> command.action == "read"
+        is AgentCommand.Note -> command.action == "list"
+        else -> false
+    }
+
     private fun step(tool: String, args: Map<*, *>, input: GeminiCommandInput, appPermitted: (String) -> Boolean): Step? {
         fun action(choices: Set<String>): String? = args.text("action", 20)?.takeIf { args.keys == setOf("action") && it in choices }
-        fun ref(key: String, quoted: Boolean = false, max: Int = 120): String? =
-            input.references[args.text(key, 12)]?.takeIf { !it.timing && (!quoted || it.quoted) }?.value?.takeIf { it.isNotBlank() && it.length <= max }
+        fun ref(key: String, literal: Boolean = false, max: Int = 120): String? =
+            input.references[args.text(key, 12)]?.takeIf { !it.timing && (!literal || it.isLiteralSafe) }?.value?.takeIf { it.isNotBlank() && it.length <= max }
         return when (tool) {
             "facts.device_info" -> {
                 val fact = args.text("fact", 12)?.takeIf { args.keys == setOf("fact") } ?: return null
                 val command = when (fact) { "battery" -> Command.BATTERY; "time" -> Command.TIME; "date" -> Command.DATE; else -> return null }
                 Step(AgentCommand.Facts(command), command.title, fact)
+            }
+            "calc.offline" -> {
+                if (args.keys != setOf("expression_ref")) return null
+                val expr = ref("expression_ref", max = 120) ?: return null
+                Step(AgentCommand.Calculate(expr), "Calculate $expr", expr)
             }
             "device.flashlight" -> {
                 val state = action(setOf("on", "off")) ?: return null
@@ -179,9 +202,46 @@ internal object GeminiCommandProposal {
                 val phrase = if (state == "mute") "mute" else "volume $state"
                 Step(AgentCommand.DeviceControl("volume_$state"), phrase, phrase)
             }
+            "device.media" -> {
+                val state = action(setOf("play", "pause", "next", "prev")) ?: return null
+                val phrase = when (state) {
+                    "play" -> "play music"
+                    "pause" -> "pause music"
+                    "next" -> "next song"
+                    else -> "previous song"
+                }
+                Step(AgentCommand.DeviceControl("media_$state"), phrase.replaceFirstChar { it.uppercase() }, phrase)
+            }
+            "device.clock" -> {
+                val act = args.text("action", 20)?.takeIf { it in setOf("set_timer", "set_alarm") } ?: return null
+                if (args.keys.any { it !in setOf("action", "time_ref", "text_ref") }) return null
+                val rawTiming = args.text("time_ref", 12)?.let { input.references[it]?.takeIf { r -> r.timing }?.value }
+                val rawArg = (rawTiming ?: ref("text_ref", max = 40))?.trim()?.takeIf { it.isNotBlank() && it.length <= 40 } ?: return null
+                val cleanArg = rawArg
+                    .replace(Regex("^(?:for|in|after)\\s+", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("^half\\s+an\\s+hour$", RegexOption.IGNORE_CASE), "30 minutes")
+                    .replace(Regex("^today\\s+at\\s+", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("^at\\s+", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                    .takeIf { it.isNotBlank() } ?: return null
+                val canonical = if (act == "set_timer") "set timer for $cleanArg" else "set alarm for $cleanArg"
+                val desc = if (act == "set_timer") "Set timer for $cleanArg" else "Set alarm for $cleanArg"
+                Step(AgentCommand.DeviceControl(act, cleanArg), desc, canonical)
+            }
             "ui.navigate" -> {
                 val state = action(setOf("home", "back")) ?: return null
                 Step(if (state == "home") AgentCommand.Home else AgentCommand.Back, "Go $state", state)
+            }
+            "ui.read" -> {
+                val state = action(setOf("read", "more", "repeat")) ?: return null
+                val cmd = when (state) { "read" -> AgentCommand.Read; "more" -> AgentCommand.ReadMore; else -> AgentCommand.Repeat }
+                val phrase = when (state) { "read" -> "read"; "more" -> "read more"; else -> "repeat" }
+                Step(cmd, phrase.replaceFirstChar { it.uppercase() }, phrase)
+            }
+            "ui.search_in_app" -> {
+                if (args.keys != setOf("text_ref")) return null
+                val query = ref("text_ref", literal = true, max = 160) ?: return null
+                Step(AgentCommand.AppSearch(query), "Search for “$query”", "search for $query")
             }
             "app.launch" -> {
                 val name = ref("name_ref") ?: args.text("name_ref", 20)?.takeIf { it in setOf("calculator", "clock") && it in input.text.split(' ') } ?: return null
@@ -190,31 +250,70 @@ internal object GeminiCommandProposal {
             }
             "tasks.reminder" -> {
                 if (args.keys.any { it !in setOf("text_ref", "time_ref") }) return null
-                val title = ref("text_ref", quoted = true, max = 300) ?: return null
+                val title = ref("text_ref", literal = true, max = 300) ?: return null
                 val time = if ("time_ref" in args) localTime(input, args.text("time_ref", 12) ?: return null) ?: return null else null
                 Step(AgentCommand.Reminder("add", title, time), "Remind me about “$title”" + time?.let { " ($it)" }.orEmpty(), "")
             }
+            "tasks.note" -> {
+                val act = args.text("action", 16)?.takeIf { it in setOf("add", "list", "search", "delete") } ?: return null
+                if (args.keys.any { it !in setOf("action", "text_ref") }) return null
+                when (act) {
+                    "list" -> if (args.keys != setOf("action")) null else Step(AgentCommand.Note("list"), "List your notes", "list my notes")
+                    "add" -> {
+                        val content = ref("text_ref", literal = true, max = 300) ?: return null
+                        Step(AgentCommand.Note("add", content = content), "Save note “$content”", "take a note $content")
+                    }
+                    "search" -> {
+                        val q = ref("text_ref", literal = true, max = 120) ?: return null
+                        Step(AgentCommand.Note("search", query = q), "Search notes for “$q”", "search notes for $q")
+                    }
+                    else -> {
+                        val q = ref("text_ref", literal = true, max = 120) ?: return null
+                        Step(AgentCommand.Note("delete", query = q), "Delete notes matching “$q”", "delete note $q")
+                    }
+                }
+            }
             "ui.type" -> {
                 if (args.keys != setOf("text_ref")) return null
-                val value = ref("text_ref", quoted = true, max = 300) ?: return null
+                val value = ref("text_ref", literal = true, max = 300) ?: return null
                 Step(AgentCommand.Type(value), "Type “$value”", "type $value")
             }
             "comms.whatsapp" -> {
                 if (args.keys != setOf("recipient_ref", "text_ref")) return null
                 val recipient = ref("recipient_ref") ?: return null
-                val text = ref("text_ref", quoted = true, max = 300) ?: return null
+                val text = ref("text_ref", literal = true, max = 300) ?: return null
                 val command = AgentCommand.Communicate(CommunicationKind.Message, recipient, text, CommunicationPolicy.whatsappPackage)
                 if (!CommunicationPolicy.validRequest(command)) return null
                 Step(command, "Message $recipient on WhatsApp saying “$text”", "on WhatsApp, message $recipient saying \"$text\"")
+            }
+            "comms.dial" -> {
+                if (args.keys != setOf("recipient_ref")) return null
+                val recipient = ref("recipient_ref", max = 80) ?: return null
+                if (CommunicationPolicy.dialNumber(recipient) == null && recipient.isBlank()) return null
+                Step(AgentCommand.Communicate(CommunicationKind.Dial, recipient), "Dial $recipient", "dial $recipient")
+            }
+            "comms.notifications" -> {
+                val act = action(setOf("read")) ?: return null
+                Step(AgentCommand.Notifications(act), "Read notifications", "read my notifications")
             }
             else -> null
         }
     }
 
-    private fun localTime(input: GeminiCommandInput, reference: String): String? =
-        input.references[reference]?.takeIf { it.timing }?.value?.takeIf {
-            it.length <= 40 && TimeScheduleParser.parseTimeSpec(it, nowMs = 0L, zone = ZoneOffset.UTC) in 1..2_592_000_000L
+    private fun localTime(input: GeminiCommandInput, reference: String): String? {
+        val raw = input.references[reference]?.takeIf { it.timing }?.value ?: return null
+        val normalized = raw
+            .replace(Regex("^(?:today)\\s+", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^for\\s+", RegexOption.IGNORE_CASE), "in ")
+            .replace(Regex("\\bhalf\\s+an\\s+hour\\b", RegexOption.IGNORE_CASE), "30 minutes")
+            .trim()
+        val candidate = if (TimeScheduleParser.parseTimeSpec(raw, nowMs = 0L, zone = ZoneOffset.UTC) in 1..2_592_000_000L) {
+            raw
+        } else {
+            normalized.takeIf { TimeScheduleParser.parseTimeSpec(it, nowMs = 0L, zone = ZoneOffset.UTC) in 1..2_592_000_000L } ?: return null
         }
+        return candidate.takeIf { it.length <= 40 }
+    }
 
     private fun Map<*, *>.text(key: String, max: Int, allowBlank: Boolean = false): String? =
         (get(key) as? String)?.takeIf { it.length <= max && (allowBlank || it.isNotBlank()) && it.none(Char::isISOControl) }
@@ -224,5 +323,5 @@ internal object GeminiCommandProposal {
         return values.map { (it as? String)?.takeIf { value -> value.length in 1..maxLength && value.none(Char::isISOControl) } ?: return null }
     }
 
-    private val unlockedTools = setOf("ui.navigate", "app.launch", "ui.type", "comms.whatsapp")
+    private val unlockedTools = setOf("ui.navigate", "ui.read", "ui.search_in_app", "app.launch", "ui.type", "comms.whatsapp", "comms.dial")
 }

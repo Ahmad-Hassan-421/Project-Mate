@@ -2,6 +2,7 @@ package dev.mate.assistant
 
 import android.provider.Settings
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -269,5 +270,75 @@ internal fun DagProgressBanner(graphs: List<TaskGraphEntity>) {
             Text("Workflow: ${active.title}", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MateCyan)
             Text(active.status.replace('_', ' '), style = MaterialTheme.typography.labelSmall)
         }
+    }
+}
+
+@Composable
+internal fun DotSegmentedBar(
+    labels: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    tagPrefix: String? = null
+) {
+    Surface(
+        color = MateSlate,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.16f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            labels.forEachIndexed { idx, label ->
+                val selected = idx == selectedIndex
+                Surface(
+                    onClick = { onSelect(idx) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (selected) MateSurfaceHigh else Color.Transparent,
+                    border = if (selected) BorderStroke(1.dp, MateCyan.copy(alpha = 0.36f)) else null,
+                    modifier = Modifier.weight(1f).let {
+                        if (tagPrefix != null) it.testTag("${tagPrefix}_$idx") else it
+                    }
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (selected) MateCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun DotSurfaceCard(
+    modifier: Modifier = Modifier,
+    borderColor: Color = MateCyan.copy(alpha = 0.14f),
+    containerColor: Color = MateSlate,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = containerColor),
+        border = BorderStroke(1.dp, borderColor)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            content = content
+        )
     }
 }
