@@ -3,6 +3,7 @@ package dev.mate.assistant
 import android.app.Notification
 import android.app.Person
 import android.app.RemoteInput
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -72,6 +73,24 @@ class MateNotificationListener : NotificationListenerService() {
     @Volatile private var lastMutedKey = ""
     @Volatile private var lastNotifTriggerAt = 0L
     @Volatile private var lastNotifTriggerKey = ""
+    private val autoReplySentAt = mutableMapOf<String, Long>()
+
+    internal fun dismissForApp(context: Context, query: String): Int {
+        val targetPkg = InstalledApps(context).resolve(query).firstOrNull()?.packageName
+        var dismissed = 0
+        for (sbn in activeNotifications.orEmpty()) {
+            if (sbn.isOngoing) continue
+            val pkg = sbn.packageName
+            val label = runCatching {
+                context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(pkg, 0)).toString()
+            }.getOrDefault("")
+            if (pkg == targetPkg || pkg.contains(query, true) || label.contains(query, true)) {
+                if (runCatching { cancelNotification(sbn.key) }.isSuccess) dismissed++
+            }
+        }
+        refreshSnapshot()
+        return dismissed
+    }
 
     override fun onListenerConnected() {
         active = this
@@ -177,6 +196,44 @@ class MateNotificationListener : NotificationListenerService() {
         }
 
         if (!sbn.isOngoing && !app.preferences.privacyMode && (title.isNotBlank() || text.isNotBlank())) {
+            val nowEpoch = System.currentTimeMillis()
+            val activeRules = app.tasksStore.tasks().activeAutomationRules()
+            for (rule in activeRules) {
+                if (rule.untilMs in 1L..nowEpoch) {
+                    app.tasksStore.tasks().deleteAutomationRule(rule.id)
+                    continue
+                }
+                when (rule.ruleKind) {
+                    "MUTE" -> {
+                        val pkgMatch = rule.appPackage.isBlank() || sbn.packageName == rule.appPackage
+                        if (pkgMatch && (rule.target.equals("all", true) || title.contains(rule.target, true))) {
+                            runCatching { cancelNotification(sbn.key) }
+                            return
+                        }
+                    }
+                    "WATCH_APP" -> {
+                        val pkgMatch = rule.appPackage.isBlank() || sbn.packageName == rule.appPackage
+                        if (pkgMatch && (title.contains(rule.target, true) || text.contains(rule.target, true))) {
+                            ReminderScheduler.notifyUser(app, (91000 + rule.id.toInt()), "Watch Alert · ${rule.payload.ifBlank { sbn.packageName }}", "$title: $text")
+                        }
+                    }
+                    "AUTO_REPLY" -> {
+                        val pkgMatch = rule.appPackage.isBlank() || sbn.packageName == rule.appPackage
+                        val senderMatch = rule.target.equals("all", true) || title.contains(rule.target, true)
+                        val replyAct = notification.actions.orEmpty().firstOrNull { a -> a.remoteInputs?.any { it.allowFreeFormInput } == true }
+                        val remote = replyAct?.remoteInputs?.firstOrNull { it.allowFreeFormInput }
+                        val rateKey = "${sbn.packageName}:${title.lowercase(java.util.Locale.ROOT)}"
+                        val lastAt = autoReplySentAt[rateKey] ?: 0L
+                        if (!isGroup && pkgMatch && senderMatch && replyAct != null && remote != null && nowEpoch - lastAt >= 60_000L) {
+                            autoReplySentAt[rateKey] = nowEpoch
+                            val fillIn = Intent()
+                            val bundle = Bundle().apply { putCharSequence(remote.resultKey, rule.payload) }
+                            RemoteInput.addResultsToIntent(replyAct.remoteInputs, fillIn, bundle)
+                            runCatching { replyAct.actionIntent.send(this, 0, fillIn) }
+                        }
+                    }
+                }
+            }
             val now = SystemClock.elapsedRealtime()
             val sig = "${sbn.packageName}|$title|${text.take(80)}"
             if (sig != lastNotifTriggerKey || now - lastNotifTriggerAt >= 15_000L) {
@@ -220,7 +277,7 @@ class MateNotificationListener : NotificationListenerService() {
         BannedCallResponder.record(app, source, person, action)
     }
 
-    private fun refreshSnapshot() {
+    internal fun refreshSnapshot() {
         val app = applicationContext as? MateApp ?: return
         if (app.preferences.privacyMode) {
             clear()

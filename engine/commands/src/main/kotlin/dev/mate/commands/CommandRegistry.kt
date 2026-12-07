@@ -57,6 +57,9 @@ object CommandRegistry {
         CommandFeature("Screen", listOf("Call this button Play", "Nickname Spotify as music"), "Teach custom spoken aliases for controls and apps.")
     )
 
+    val extendedCategories: Map<String, List<CommandTemplate>>
+        get() = CommandSuggestionCatalog.templates.groupBy { it.category }
+
     private fun key(phrase: String) = phrase.lowercase(Locale.ROOT).trim().trimEnd('.', '!', '?')
     private val exact = features.flatMap { entry -> entry.command?.let { value -> entry.phrases.map { key(it) to value } }.orEmpty() }.toMap()
     internal fun exact(phrase: String) = exact[key(phrase)]

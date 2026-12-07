@@ -330,23 +330,40 @@ private fun Choice(title: String, initial: String, options: List<Pair<String, St
 @Composable
 internal fun FeaturesScreen(onBack: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
+    val matchingTemplates = dev.mate.commands.CommandSuggestionCatalog.templates.filter { tpl ->
+        query.isBlank() || (tpl.category + " " + tpl.template + " " + tpl.hint).contains(query.trim(), true)
+    }.groupBy { it.category }
     val matching = CommandRegistry.features.filter { feature ->
         query.isBlank() || (feature.category + " " + feature.phrases.joinToString(" ") + " " + feature.description).contains(query.trim(), true)
     }.groupBy { it.category }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         TextButton(onClick = onBack) { Text("‹  Back to settings") }
-        OutlinedTextField(query, { query = it.take(100) }, label = { Text("Find a command") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(
+            query,
+            { query = it.take(100) },
+            label = { Text("Search all commands") },
+            placeholder = { Text("Try battery, expense, focus, translate...") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
-            if (matching.isEmpty()) item { Text("No commands match that search.", Modifier.padding(vertical = 12.dp)) }
+            if (matching.isEmpty() && matchingTemplates.isEmpty()) item { Text("No commands match that search.", Modifier.padding(vertical = 12.dp)) }
+            for ((category, items) in matchingTemplates) {
+                item { Text(category, color = MateCyan, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp)) }
+                items(items) { tpl ->
+                    DotSurfaceCard {
+                        Text(tpl.template.trim(), style = MaterialTheme.typography.titleSmall)
+                        Text(tpl.hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
             for ((category, items) in matching) {
-                item { Text(category, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp)) }
+                item { Text("$category (Built-in)", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp)) }
                 items(items) { feature ->
-                    Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(feature.phrases.joinToString(" · "), style = MaterialTheme.typography.titleSmall)
-                            Text(feature.description, style = MaterialTheme.typography.bodyMedium)
-                            Text(feature.access, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-                        }
+                    DotSurfaceCard {
+                        Text(feature.phrases.joinToString(" · "), style = MaterialTheme.typography.titleSmall)
+                        Text(feature.description, style = MaterialTheme.typography.bodyMedium)
+                        Text(feature.access, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }

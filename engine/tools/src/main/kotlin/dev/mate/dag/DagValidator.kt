@@ -5,7 +5,7 @@ package dev.mate.dag
  * checks unique node IDs and valid dependency edges, and detects cycles via Kahn's algorithm.
  */
 object DagValidator {
-    const val MAX_NODES = 40
+    const val MAX_NODES = 1000
 
     fun validate(graph: DagGraphSpec): Result<List<String>> {
         if (graph.nodes.isEmpty()) {

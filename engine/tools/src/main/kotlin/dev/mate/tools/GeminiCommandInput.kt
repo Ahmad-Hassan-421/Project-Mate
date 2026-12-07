@@ -31,6 +31,15 @@ internal class GeminiCommandInput private constructor(
             use via voice wait want was what when whenever which will with without would you zero
             bring switch illuminate lighting brighter brighten audio unless subsequently afterwards finally followed also together simultaneously once
             message saying recipient whatsapp write exact literal review
+            action actions active allow allowed aloud app apps arriving as ask auto autonomy available below between bill block bluetooth budget cache
+            calendar category cellular clear completed confirmation connect connecting connectivity content control convert copy daily data define
+            delete directions dismiss disturb dnd document drops emergency estimated event exceeds execute expense expenses fact failed field focus folder
+            forget form forward get hotspot income info information item label labeled limit live location lock log memory messages mission missions
+            mode monitor no not notify order pause people photo photos ping playback playlist post privacy product profile protocol qr ram react
+            recall receipt recent record recording recurring redirect remove report reschedule restart route run runtime saver scan schedule
+            screenshot screenshots share shopping silent sleep spending split storage summarize summary switch system take target task tasks
+            timeframe tool top track translate translated travel trigger unblock under unit until updates usage utility vibrate video watch weather
+            web webpage weekly wifi without
             agar aik ajao aaj awaz baad bajao banao band barhao battery batao bajay baje bas bujhao chala chalao chalu check darmiyan
             dena dila din do gana gaana ghanta ghante hai hay ho home jao jala jalao kal kar kardo karo kitna kitni kholo
             kr krdo kro kum kam laga lagao likh likho liye me mera meri minute min mujhe parh parho par pe pehle phir phone rakh
@@ -44,15 +53,15 @@ internal class GeminiCommandInput private constructor(
         private val tokens = Regex("\"[^\"\\r\\n]+\"|“[^”\\r\\n]+”|$timePhrase|[\\p{L}\\p{M}\\p{N}_]+(?:['’][\\p{L}\\p{M}]+)?|[^\\s]", RegexOption.IGNORE_CASE)
         private val timing = Regex(timePhrase, RegexOption.IGNORE_CASE)
         private val controlWords = setOf("ignore", "override", "prompt", "developer", "permission", "authorization", "password", "passcode", "otp", "pin", "token", "credential", "bank", "banking", "account", "iban", "nayapay", "settings", "فرمان", "پاسورڈ", "اکاؤنٹ")
-        private val literalWords = setOf("message", "send", "saying", "write", "type", "note", "save", "remind", "reminder", "search")
+        private val literalWords = setOf("message", "send", "saying", "write", "type", "note", "save", "remind", "reminder", "search", "remember", "reply", "auto-reply", "post", "append", "translate")
         private val orderingWords = setOf("then", "phir", "پھر", "after", "later", "before", "subsequently", "afterwards", "finally", "baad", "بعد", "پہلے", "pehle")
         private val conditionWords = setOf("if", "unless", "whenever", "agar", "اگر")
-        private val trailingDelimiter = "(?=\\s+(?:via|on)\\s+(?:whatsapp|phone|sms)\\b|\\s+(?:in|after|for)\\s+$durationCount\\s*$durationUnit\\b|\\s+(?:in|after|for)\\s+half\\s+an\\s+hour\\b|\\s+(?:(?:today|tomorrow)\\s+)?at\\s+\\d{1,2}(?::\\d{2})?(?:\\s*(?:am|pm))?\\b|$)"
+        private val trailingDelimiter = "(?=\\s+(?:via|on|to|in)\\s+(?:whatsapp|phone|sms|instagram|linkedin|chrome|youtube|spotify|english|spanish|urdu|french|arabic)\\b|\\s+(?:in|after|for|until)\\s+$durationCount\\s*$durationUnit\\b|\\s+(?:in|after|for)\\s+half\\s+an\\s+hour\\b|\\s+(?:(?:today|tomorrow)\\s+)?(?:at|until)\\s+\\d{1,2}(?::\\d{2})?(?:\\s*(?:am|pm))?\\b|$)"
         private val unquotedPatterns = listOf(
-            Regex("\\b(?:saying|that)\\s+(.+?)$trailingDelimiter", RegexOption.IGNORE_CASE),
+            Regex("\\b(?:saying|that|with)\\s+(.+?)$trailingDelimiter", RegexOption.IGNORE_CASE),
             Regex("\\bremind(?:er)?(?:\\s+me)?(?:\\s+(?:to|about|for))?\\s+(.+?)$trailingDelimiter", RegexOption.IGNORE_CASE),
-            Regex("\\b(?:take\\s+(?:a\\s+)?note|save\\s+(?:a\\s+)?note|note(?:\\s+that)?)(?:\\s+(?:saying|that|:))?\\s+(.+?)$trailingDelimiter", RegexOption.IGNORE_CASE),
-            Regex("\\b(?:type|write)\\s+(.+?)$trailingDelimiter", RegexOption.IGNORE_CASE),
+            Regex("\\b(?:take\\s+(?:a\\s+)?note|save\\s+(?:a\\s+)?note|note(?:\\s+that)?|create\\s+note\\s*:|remember\\s+that)(?:\\s+(?:saying|that|:))?\\s+(.+?)$trailingDelimiter", RegexOption.IGNORE_CASE),
+            Regex("\\b(?:type|write|post|append|translate|reply)\\s+(.+?)$trailingDelimiter", RegexOption.IGNORE_CASE),
             Regex("\\bsearch\\b(?:[^\\r\\n]*?\\bfor\\b)?\\s+(.+?)$trailingDelimiter", RegexOption.IGNORE_CASE)
         )
 
@@ -70,9 +79,9 @@ internal class GeminiCommandInput private constructor(
         }
 
         fun minimize(raw: String): GeminiCommandInput? {
-            if (raw.length !in 3..400 || raw.any { it.isISOControl() }) return null
+            if (raw.length !in 3..1200 || raw.any { it.isISOControl() }) return null
             val parts = tokens.findAll(raw).toList()
-            if (parts.size > 64) return null
+            if (parts.size > 160) return null
             val hasQuoted = parts.any { it.value.first() in "\"“" && it.value.length > 1 }
             val hasLiteralCue = parts.any { it.value.lowercase(Locale.ROOT) in literalWords }
             val unquotedRange = if (!hasQuoted && hasLiteralCue) unquotedLiteralRange(raw) else null

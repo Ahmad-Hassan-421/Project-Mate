@@ -19,7 +19,8 @@ data class ReminderEntity(
 data class NoteEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val content: String,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    @ColumnInfo(defaultValue = "''") val title: String = ""
 )
 
 @Entity(tableName = "routines")
@@ -41,7 +42,58 @@ data class ScheduledChainEntity(
     val lastOutput: String = "",
     val createdAt: Long = System.currentTimeMillis(),
     @ColumnInfo(defaultValue = "'RUN_QUIETLY'") val executionMode: String = "RUN_QUIETLY",
-    @ColumnInfo(defaultValue = "0") val expiresAtMs: Long = 0L
+    @ColumnInfo(defaultValue = "0") val expiresAtMs: Long = 0L,
+    @ColumnInfo(defaultValue = "''") val recurrenceRule: String = "",
+    @ColumnInfo(defaultValue = "0") val paused: Boolean = false
+)
+
+@Entity(tableName = "command_habits")
+data class CommandHabitEntity(
+    @PrimaryKey val habitKey: String,
+    val displayCommand: String,
+    val useCount: Int = 0,
+    val autofillCount: Int = 0,
+    val lastUsedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "finance_entries",
+    indices = [Index("createdAt"), Index("kind")]
+)
+data class FinanceEntryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val kind: String, // EXPENSE | INCOME
+    val amount: Double,
+    val currency: String = "",
+    val categoryOrSource: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "checklist_items",
+    indices = [Index("listName")]
+)
+data class ChecklistItemEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val listName: String,
+    val itemText: String,
+    val completed: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "automation_rules",
+    indices = [Index("ruleKind"), Index("target")]
+)
+data class AutomationRuleEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val ruleKind: String, // AUTO_REPLY | MUTE | APP_BLOCK | APP_LIMIT | APP_LOCK | WATCH_APP | CONFIRM_ACTION
+    val target: String,
+    val appPackage: String = "",
+    val payload: String = "",
+    val untilMs: Long = 0L,
+    val enabled: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 @Entity(tableName = "banned_people")
@@ -808,6 +860,61 @@ interface TasksDao {
 
     @Query("UPDATE pulse_briefings SET dismissed = 1 WHERE id = :id")
     suspend fun dismissBriefing(id: Long)
+
+    // v2.2: Command Habit Training, Finance Ledger, Checklists, Automation Rules & Recurring Schedules
+    @Query("UPDATE scheduled_chains SET paused = :paused, status = :status WHERE id = :id")
+    suspend fun setChainPaused(id: Long, paused: Boolean, status: String)
+
+    @Query("SELECT * FROM scheduled_chains WHERE recurrenceRule != '' ORDER BY createdAt DESC")
+    suspend fun recurringChains(): List<ScheduledChainEntity>
+
+    @Query("SELECT * FROM scheduled_chains ORDER BY createdAt DESC")
+    suspend fun allChains(): List<ScheduledChainEntity>
+
+    @Query("SELECT * FROM reminders ORDER BY createdAt DESC")
+    suspend fun allReminders(): List<ReminderEntity>
+
+    @Query("UPDATE notes SET content = :content WHERE id = :id")
+    suspend fun updateNoteContent(id: Long, content: String)
+
+    @Query("SELECT * FROM command_habits ORDER BY (useCount * 3 + autofillCount * 5) DESC, lastUsedAt DESC LIMIT 200")
+    fun observeCommandHabits(): Flow<List<CommandHabitEntity>>
+
+    @Query("SELECT * FROM command_habits WHERE habitKey = :key LIMIT 1")
+    suspend fun findCommandHabit(key: String): CommandHabitEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCommandHabit(habit: CommandHabitEntity)
+
+    @Insert
+    suspend fun insertFinanceEntry(entry: FinanceEntryEntity): Long
+
+    @Query("SELECT * FROM finance_entries WHERE createdAt >= :sinceMs ORDER BY createdAt DESC")
+    suspend fun financeEntriesSince(sinceMs: Long): List<FinanceEntryEntity>
+
+    @Query("SELECT * FROM checklist_items WHERE lower(listName) = lower(:listName) ORDER BY completed ASC, createdAt ASC")
+    suspend fun listItems(listName: String): List<ChecklistItemEntity>
+
+    @Insert
+    suspend fun insertChecklistItem(item: ChecklistItemEntity): Long
+
+    @Query("UPDATE checklist_items SET completed = :completed WHERE id = :id")
+    suspend fun setChecklistItemDone(id: Long, completed: Boolean)
+
+    @Insert
+    suspend fun insertAutomationRule(rule: AutomationRuleEntity): Long
+
+    @Query("SELECT * FROM automation_rules WHERE enabled = 1 ORDER BY createdAt DESC")
+    suspend fun activeAutomationRules(): List<AutomationRuleEntity>
+
+    @Query("SELECT * FROM automation_rules WHERE ruleKind = :kind AND enabled = 1 ORDER BY createdAt DESC")
+    suspend fun activeAutomationRulesOfKind(kind: String): List<AutomationRuleEntity>
+
+    @Query("UPDATE automation_rules SET enabled = 0 WHERE ruleKind = :kind AND lower(target) = lower(:target)")
+    suspend fun disableAutomationRulesForTarget(kind: String, target: String)
+
+    @Query("DELETE FROM automation_rules WHERE id = :id")
+    suspend fun deleteAutomationRule(id: Long)
 }
 
 @Database(
@@ -830,15 +937,80 @@ interface TasksDao {
         AuditEventEntity::class,
         MissionEntity::class,
         PulseBriefingEntity::class,
-        BackupAliasRestoreEntity::class
+        BackupAliasRestoreEntity::class,
+        CommandHabitEntity::class,
+        FinanceEntryEntity::class,
+        ChecklistItemEntity::class,
+        AutomationRuleEntity::class
     ],
-    version = 8
+    version = 9
 )
 abstract class MateTasksStore : RoomDatabase() {
     abstract fun tasks(): TasksDao
 
     companion object {
-        const val SCHEMA_VERSION = 8
+        const val SCHEMA_VERSION = 9
+
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE notes ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE scheduled_chains ADD COLUMN recurrenceRule TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE scheduled_chains ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `command_habits` (
+                        `habitKey` TEXT NOT NULL PRIMARY KEY,
+                        `displayCommand` TEXT NOT NULL,
+                        `useCount` INTEGER NOT NULL,
+                        `autofillCount` INTEGER NOT NULL,
+                        `lastUsedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `finance_entries` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `amount` REAL NOT NULL,
+                        `currency` TEXT NOT NULL,
+                        `categoryOrSource` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_finance_entries_createdAt` ON `finance_entries` (`createdAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_finance_entries_kind` ON `finance_entries` (`kind`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `checklist_items` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `listName` TEXT NOT NULL,
+                        `itemText` TEXT NOT NULL,
+                        `completed` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_checklist_items_listName` ON `checklist_items` (`listName`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `automation_rules` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `ruleKind` TEXT NOT NULL,
+                        `target` TEXT NOT NULL,
+                        `appPackage` TEXT NOT NULL,
+                        `payload` TEXT NOT NULL,
+                        `untilMs` INTEGER NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_automation_rules_ruleKind` ON `automation_rules` (`ruleKind`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_automation_rules_target` ON `automation_rules` (`target`)")
+            }
+        }
 
         val MIGRATION_7_8 = object : Migration(7, 8) {
             override fun migrate(db: SupportSQLiteDatabase) {

@@ -276,6 +276,17 @@ class AutonReasonerV2(
         is AgentCommand.Search, is AgentCommand.Gemini -> "query.external" to null
         is AgentCommand.Utility -> "assistant.utility" to null
         is AgentCommand.Clarify -> "assistant.clarify" to null
+        is AgentCommand.MessagingRule -> "comms.manage" to null
+        is AgentCommand.RecurringTask -> "tasks.recurring" to null
+        is AgentCommand.AppUiOp -> "ui.app_action" to null
+        is AgentCommand.SystemSetting -> "device.system" to null
+        is AgentCommand.AgentControlOp -> "agent.control" to null
+        is AgentCommand.CalendarOp -> "tasks.calendar" to null
+        is AgentCommand.ListOp -> "tasks.list" to null
+        is AgentCommand.MediaOp -> "media.control" to null
+        is AgentCommand.WebMonitorOp -> "web.monitor" to null
+        is AgentCommand.FinanceOp -> "tasks.finance" to null
+        is AgentCommand.WellbeingOp -> "wellbeing.control" to null
         else -> null to null
     }
 
@@ -309,6 +320,7 @@ class AutonReasonerV2(
                 base["action"] = command.action
                 command.content?.let { base["content"] = it }
                 command.query?.let { base["query"] = it }
+                command.title?.let { base["title"] = it }
             }
             is AgentCommand.Ban -> {
                 base["action"] = command.action
@@ -390,6 +402,56 @@ class AutonReasonerV2(
             }
             is AgentCommand.Utility -> base["name"] = command.name
             is AgentCommand.Clarify -> base["question"] = command.question
+            is AgentCommand.MessagingRule -> {
+                base["kind"] = command.kind; base["target"] = command.target
+                command.app?.let { base["app"] = it }; command.text?.let { base["text"] = it }
+                command.timeSpec?.let { base["timeSpec"] = it }; command.secondTarget?.let { base["secondTarget"] = it }
+            }
+            is AgentCommand.RecurringTask -> {
+                base["action"] = command.action; base["task"] = command.task
+                command.schedule?.let { base["schedule"] = it }; command.trigger?.let { base["trigger"] = it }
+            }
+            is AgentCommand.AppUiOp -> {
+                base["action"] = command.action
+                command.target?.let { base["target"] = it }; command.app?.let { base["app"] = it }
+                command.content?.let { base["content"] = it }; command.field?.let { base["field"] = it }
+            }
+            is AgentCommand.SystemSetting -> {
+                base["action"] = command.action; base["target"] = command.target
+                command.state?.let { base["state"] = it }; command.value?.let { base["value"] = it }
+                command.until?.let { base["until"] = it }
+            }
+            is AgentCommand.AgentControlOp -> {
+                base["action"] = command.action
+                command.target?.let { base["target"] = it }; command.detail?.let { base["detail"] = it }
+            }
+            is AgentCommand.CalendarOp -> {
+                base["action"] = command.action
+                command.title?.let { base["title"] = it }; command.dateSpec?.let { base["dateSpec"] = it }
+                command.timeSpec?.let { base["timeSpec"] = it }
+            }
+            is AgentCommand.ListOp -> {
+                base["action"] = command.action; base["listName"] = command.listName
+                command.item?.let { base["item"] = it }
+            }
+            is AgentCommand.MediaOp -> {
+                base["action"] = command.action
+                command.target?.let { base["target"] = it }; command.app?.let { base["app"] = it }
+                command.detail?.let { base["detail"] = it }; command.count?.let { base["count"] = it }
+            }
+            is AgentCommand.WebMonitorOp -> {
+                base["action"] = command.action; base["queryOrUrl"] = command.queryOrUrl
+                command.target?.let { base["target"] = it }; command.detail?.let { base["detail"] = it }
+            }
+            is AgentCommand.FinanceOp -> {
+                base["action"] = command.action
+                command.amount?.let { base["amount"] = it }; command.categoryOrSource?.let { base["categoryOrSource"] = it }
+                command.timeframe?.let { base["timeframe"] = it }
+            }
+            is AgentCommand.WellbeingOp -> {
+                base["action"] = command.action
+                command.target?.let { base["target"] = it }; command.durationOrTime?.let { base["durationOrTime"] = it }
+            }
             else -> {}
         }
         return base

@@ -313,6 +313,27 @@ class GeminiBrainTest {
         assertEquals("crank the sound up" to "volume up", learnVolume.learning)
     }
 
+    @Test fun geminiMiddlemanTranslatesGenericCategoryCommandsSafely() = runBlocking {
+        val packTools = available + setOf("device.system", "tasks.finance", "wellbeing.control")
+        val dimScreen = CommandUnderstandingRouter(
+            GeminiRestClient({ envelope(proposal(listOf(node(
+                tool = "device.system",
+                arguments = mapOf("action" to "set_brightness", "value_ref" to "ref_1")
+            )))) }, { "fixture-key" }, { true }),
+            { true }, { false }, { packTools }, { true }
+        ).route("Make screen brightness level 40 please", unknown) as GeminiRoute.Review
+        assertEquals(AgentCommand.SystemSetting("set_brightness", "set_brightness", value = "40"), dimScreen.command)
+
+        val focusMode = CommandUnderstandingRouter(
+            GeminiRestClient({ envelope(proposal(listOf(node(
+                tool = "wellbeing.control",
+                arguments = mapOf("action" to "focus_start", "time_ref" to "ref_1")
+            )))) }, { "fixture-key" }, { true }),
+            { true }, { false }, { packTools }, { true }
+        ).route("Start focus mode for 25 minutes", unknown) as GeminiRoute.Review
+        assertEquals(AgentCommand.WellbeingOp("focus_start", durationOrTime = "for 25 minutes"), focusMode.command)
+    }
+
     private fun router(send: suspend (HttpRequestSpec) -> HttpResponseSpec, enabled: () -> Boolean = { true },
         fallback: () -> Boolean = { false }) = CommandUnderstandingRouter(GeminiRestClient(send, { "fixture-key" }, enabled),
         enabled, fallback, { available }, { true })

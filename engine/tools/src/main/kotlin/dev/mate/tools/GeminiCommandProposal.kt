@@ -23,7 +23,18 @@ internal object GeminiCommandProposal {
         "ui.type" to "text_ref: local text reference",
         "comms.whatsapp" to "recipient_ref: local recipient reference, text_ref: local message text reference",
         "comms.dial" to "recipient_ref: local contact or phone number reference",
-        "comms.notifications" to "action: read"
+        "comms.notifications" to "action: read",
+        "comms.manage" to "action: summarize_unread | auto_reply | mute | forward; target_ref, app_ref, text_ref, time_ref, second_target_ref",
+        "tasks.recurring" to "action: daily | weekly | interval | pause | resume | delete | when_battery | when_location | when_connectivity | when_trigger; task_ref, time_ref, trigger_ref",
+        "ui.app_action" to "action: post | react | save_item | share_screen | copy_data | fill_form | watch_app | find_product_under; target_ref, app_ref, text_ref, field_ref",
+        "device.system" to "action: toggle | set_volume | set_brightness | dnd | sound_profile | battery_saver | battery_runtime | clear_bg_apps | storage_ram | restart; target_ref, state, value_ref, time_ref",
+        "agent.control" to "action: report_actions | summarize_missions | active_tasks | recall | forget | set_autonomy | pause_all | resume_all | confirm_before | summarize_text; target_ref, text_ref",
+        "tasks.calendar" to "action: set_alarm_labeled | add_event | read_schedule | reschedule; title_ref, date_ref, time_ref",
+        "tasks.list" to "action: add_item | show_list | check_item; list_ref, text_ref",
+        "media.control" to "action: play_search | toggle_playback | screenshot | screen_record_start | screen_record_stop | open_camera | find_photos | delete_screenshots | read_aloud | scan; target_ref, app_ref, text_ref, count",
+        "web.monitor" to "action: summarize_url | track_monitor | alert_topic | translate | define | weather | directions | travel_time | track_order; query_ref, target_ref, text_ref",
+        "tasks.finance" to "action: log_expense | log_income | summarize_spending | bill_reminder | alert_limit; amount_ref, target_ref, time_ref",
+        "wellbeing.control" to "action: focus_start | app_block_until | app_limit_daily | screen_time_report | dismiss_app_notifications | hide_lockscreen_sensitive | app_lock_auth | clear_app_cache | live_location_share | emergency_protocol; target_ref, time_ref"
     )
 
     fun supportedTools(registeredTools: Set<String>): Set<String> = tools.keys.intersect(registeredTools)
@@ -53,7 +64,14 @@ internal object GeminiCommandProposal {
         val node = obj(linkedMapOf(
             "node_id" to str,
             "tool_id" to mapOf("type" to "string", "enum" to tools.keys.filter { it in registeredTools }),
-            "arguments" to obj(listOf("fact", "action", "name_ref", "text_ref", "recipient_ref", "time_ref", "expression_ref").associateWith { str }, emptyList()),
+            "arguments" to obj(
+                listOf(
+                    "fact", "action", "name_ref", "text_ref", "recipient_ref", "time_ref", "expression_ref",
+                    "target_ref", "app_ref", "second_target_ref", "task_ref", "trigger_ref", "field_ref",
+                    "state", "value_ref", "title_ref", "date_ref", "list_ref", "query_ref", "amount_ref", "count"
+                ).associateWith { str },
+                emptyList()
+            ),
             "depends_on" to list(str, MAX_NODES - 1),
             "time_ref" to str,
             "constraints" to list(str + ("enum" to listOf("unlocked")), 1)
@@ -182,6 +200,8 @@ internal object GeminiCommandProposal {
         fun action(choices: Set<String>): String? = args.text("action", 20)?.takeIf { args.keys == setOf("action") && it in choices }
         fun ref(key: String, literal: Boolean = false, max: Int = 120): String? =
             input.references[args.text(key, 12)]?.takeIf { !it.timing && (!literal || it.isLiteralSafe) }?.value?.takeIf { it.isNotBlank() && it.length <= max }
+        fun tokenOrRef(key: String, max: Int = 120): String? =
+            ref(key, literal = false, max = max) ?: args.text(key, max)?.takeIf { it in input.text.lowercase().split(' ') }
         return when (tool) {
             "facts.device_info" -> {
                 val fact = args.text("fact", 12)?.takeIf { args.keys == setOf("fact") } ?: return null
@@ -295,6 +315,126 @@ internal object GeminiCommandProposal {
             "comms.notifications" -> {
                 val act = action(setOf("read")) ?: return null
                 Step(AgentCommand.Notifications(act), "Read notifications", "read my notifications")
+            }
+            "comms.manage" -> {
+                val act = args.text("action", 30)?.takeIf { it in setOf("summarize_unread", "auto_reply", "mute", "forward") } ?: return null
+                val tgt = tokenOrRef("target_ref") ?: if (act == "auto_reply") "all" else return null
+                val appVal = tokenOrRef("app_ref", 40)
+                val txt = ref("text_ref", literal = true, max = 300)
+                val tRef = args.text("time_ref", 24)?.let { input.references[it]?.value ?: it }
+                val tgt2 = tokenOrRef("second_target_ref")
+                Step(AgentCommand.MessagingRule(act, tgt, appVal, txt, tRef, tgt2), "Messaging: $act ($tgt)", "")
+            }
+            "tasks.recurring" -> {
+                val act = args.text("action", 30)?.takeIf {
+                    it in setOf("daily", "weekly", "interval", "pause", "resume", "delete", "when_battery", "when_location", "when_connectivity", "when_trigger")
+                } ?: return null
+                val task = ref("task_ref", max = 160) ?: args.text("task_ref", 80)?.takeIf { it.isNotBlank() } ?: return null
+                val sched = args.text("time_ref", 40)?.let { input.references[it]?.value ?: it }
+                val trig = tokenOrRef("trigger_ref", 120) ?: args.text("trigger_ref", 80)
+                Step(AgentCommand.RecurringTask(act, task, sched, trig), "Automation ($act): $task", "")
+            }
+            "ui.app_action" -> {
+                val act = args.text("action", 30)?.takeIf {
+                    it in setOf("post", "react", "save_item", "share_screen", "copy_data", "fill_form", "watch_app", "find_product_under")
+                } ?: return null
+                Step(
+                    AgentCommand.AppUiOp(
+                        action = act,
+                        target = tokenOrRef("target_ref", 120),
+                        app = tokenOrRef("app_ref", 60),
+                        content = ref("text_ref", literal = true, max = 300) ?: tokenOrRef("text_ref", 120),
+                        field = tokenOrRef("field_ref", 80)
+                    ),
+                    "App UI ($act)",
+                    ""
+                )
+            }
+            "device.system" -> {
+                val act = args.text("action", 30)?.takeIf {
+                    it in setOf("toggle", "set_volume", "set_brightness", "dnd", "sound_profile", "battery_saver", "battery_runtime", "clear_bg_apps", "storage_ram", "restart")
+                } ?: return null
+                val tgt = tokenOrRef("target_ref", 40) ?: act
+                val stateVal = args.text("state", 24)
+                val valStr = tokenOrRef("value_ref", 24)
+                val untilVal = args.text("time_ref", 40)?.let { input.references[it]?.value ?: it }
+                Step(AgentCommand.SystemSetting(act, tgt, stateVal, valStr, untilVal), "System ($act: $tgt)", "")
+            }
+            "agent.control" -> {
+                val act = args.text("action", 30)?.takeIf {
+                    it in setOf("report_actions", "summarize_missions", "active_tasks", "recall", "forget", "set_autonomy", "pause_all", "resume_all", "confirm_before", "summarize_text")
+                } ?: return null
+                Step(
+                    AgentCommand.AgentControlOp(
+                        act,
+                        tokenOrRef("target_ref", 120),
+                        ref("text_ref", literal = true, max = 300) ?: tokenOrRef("text_ref", 120)
+                    ),
+                    "Agent ($act)",
+                    ""
+                )
+            }
+            "tasks.calendar" -> {
+                val act = args.text("action", 30)?.takeIf { it in setOf("set_alarm_labeled", "add_event", "read_schedule", "reschedule") } ?: return null
+                Step(
+                    AgentCommand.CalendarOp(
+                        act,
+                        ref("title_ref", max = 120) ?: tokenOrRef("title_ref", 80),
+                        tokenOrRef("date_ref", 40),
+                        args.text("time_ref", 40)?.let { input.references[it]?.value ?: it }
+                    ),
+                    "Calendar ($act)",
+                    ""
+                )
+            }
+            "tasks.list" -> {
+                val act = args.text("action", 24)?.takeIf { it in setOf("add_item", "show_list", "check_item") } ?: return null
+                val listName = tokenOrRef("list_ref", 60) ?: "shopping list"
+                val item = ref("text_ref", literal = true, max = 160) ?: tokenOrRef("text_ref", 80)
+                Step(AgentCommand.ListOp(act, listName, item), "Checklist ($act in $listName)", "")
+            }
+            "media.control" -> {
+                val act = args.text("action", 30)?.takeIf {
+                    it in setOf("play_search", "toggle_playback", "screenshot", "screen_record_start", "screen_record_stop", "open_camera", "find_photos", "delete_screenshots", "read_aloud", "scan")
+                } ?: return null
+                val countVal = args.text("count", 8)?.toIntOrNull()
+                Step(
+                    AgentCommand.MediaOp(
+                        act,
+                        tokenOrRef("target_ref", 120),
+                        tokenOrRef("app_ref", 60),
+                        ref("text_ref", literal = true, max = 300) ?: tokenOrRef("text_ref", 80),
+                        countVal
+                    ),
+                    "Media ($act)",
+                    ""
+                )
+            }
+            "web.monitor" -> {
+                val act = args.text("action", 30)?.takeIf {
+                    it in setOf("summarize_url", "track_monitor", "alert_topic", "translate", "define", "weather", "directions", "travel_time", "track_order")
+                } ?: return null
+                val q = ref("query_ref", literal = true, max = 300) ?: tokenOrRef("query_ref", 120) ?: ref("text_ref", literal = true, max = 300) ?: return null
+                Step(
+                    AgentCommand.WebMonitorOp(act, q, tokenOrRef("target_ref", 80), tokenOrRef("text_ref", 80)),
+                    "Web/Info ($act)",
+                    ""
+                )
+            }
+            "tasks.finance" -> {
+                val act = args.text("action", 30)?.takeIf { it in setOf("log_expense", "log_income", "summarize_spending", "bill_reminder", "alert_limit") } ?: return null
+                val amt = tokenOrRef("amount_ref", 24)
+                val cat = tokenOrRef("target_ref", 60)
+                val tf = tokenOrRef("time_ref", 40)
+                Step(AgentCommand.FinanceOp(act, amt, cat, tf), "Finance ($act)", "")
+            }
+            "wellbeing.control" -> {
+                val act = args.text("action", 32)?.takeIf {
+                    it in setOf("focus_start", "app_block_until", "app_limit_daily", "screen_time_report", "dismiss_app_notifications", "hide_lockscreen_sensitive", "app_lock_auth", "clear_app_cache", "live_location_share", "emergency_protocol")
+                } ?: return null
+                val tgt = tokenOrRef("target_ref", 80)
+                val dur = args.text("time_ref", 40)?.let { input.references[it]?.value ?: it }
+                Step(AgentCommand.WellbeingOp(act, tgt, dur), "Wellbeing ($act)", "")
             }
             else -> null
         }

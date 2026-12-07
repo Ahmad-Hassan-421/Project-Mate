@@ -94,18 +94,18 @@ class DagExecutionEngineTest {
 
         val tooLarge = DagGraphSpec(
             graphId = "big",
-            title = "41 nodes",
-            nodes = (1..41).map { DagNodeSpec("n$it", DagNodeType.TOOL_CALL, "N$it", toolOrSubagentId = "facts.device_info") }
+            title = "1001 nodes",
+            nodes = (1..1001).map { DagNodeSpec("n$it", DagNodeType.TOOL_CALL, "N$it", toolOrSubagentId = "facts.device_info") }
         )
         assertTrue(DagValidator.validate(tooLarge).isFailure)
 
-        // 25-step workflow (> old 10-step limit!) passes validation cleanly
-        val chain25 = (1..25).map { AgentCommand.Facts(Command.TIME) }
+        // 50-step workflow (> old 40-step limit!) passes validation cleanly
+        val chain50 = (1..50).map { AgentCommand.Facts(Command.TIME) }
         val registry = testRegistry()
         val reasoner = AutonReasonerV2(registry, LocalLlmEngine())
-        val graph25 = DagBuilder.fromCommands("g25", "25-step chain", chain25, reasoner, registry)
-        assertEquals(25, graph25.nodes.size)
-        assertTrue(DagValidator.validate(graph25).isSuccess)
+        val graph50 = DagBuilder.fromCommands("g50", "50-step chain", chain50, reasoner, registry)
+        assertEquals(50, graph50.nodes.size)
+        assertTrue(DagValidator.validate(graph50).isSuccess)
     }
 
     @Test

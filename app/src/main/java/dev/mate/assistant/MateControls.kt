@@ -48,6 +48,8 @@ class MateControls : AccessibilityService() {
     internal val explorer by lazy { ScreenExplorerController(this) }
     private var scanJob: Job? = null
     private var bannedCheckAt = 0L
+    private var lastRuleCheckPkg = ""
+    private var lastRuleCheckAt = 0L
     private var executionView: android.view.View? = null
     private var unlockReceiver: BroadcastReceiver? = null
     private var confirmation: kotlinx.coroutines.CancellableContinuation<Boolean>? = null
@@ -111,6 +113,11 @@ class MateControls : AccessibilityService() {
             if (ReminderScheduler.hasWaitingChains && getSystemService(KeyguardManager::class.java)?.isDeviceLocked == false) {
                 scope.launch { ReminderScheduler.resumeDueChains(application as MateApp) }
             }
+            if (pkg != lastRuleCheckPkg || now - lastRuleCheckAt >= 2000L) {
+                lastRuleCheckPkg = pkg
+                lastRuleCheckAt = now
+                scope.launch { enforceForegroundAppRules(pkg) }
+            }
         }
         if (pkg in setOf("com.whatsapp", "com.whatsapp.w4b", "com.android.systemui")) {
             if (now - bannedCheckAt >= 250L) {
@@ -135,6 +142,27 @@ class MateControls : AccessibilityService() {
         scanJob?.cancel()
         scanJob=scope.launch { delay(250); explorer.refreshed(explorer.understanding.refreshQuietly()) }
     }
+    private suspend fun enforceForegroundAppRules(pkg: String) {
+        val app = application as? MateApp ?: return
+        val now = System.currentTimeMillis()
+        val rules = app.tasksStore.tasks().activeAutomationRules()
+        for (rule in rules) {
+            if (rule.ruleKind == "APP_BLOCK" && rule.appPackage.equals(pkg, true)) {
+                if (rule.untilMs in 1L..now) {
+                    app.tasksStore.tasks().deleteAutomationRule(rule.id)
+                } else {
+                    performGlobalAction(GLOBAL_ACTION_HOME)
+                    showExecution("${rule.target} is blocked until ${ReminderScheduler.formatTrigger(rule.untilMs)}.")
+                    return
+                }
+            } else if (rule.ruleKind == "APP_LOCK" && rule.appPackage.equals(pkg, true)) {
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                showExecution("${rule.target} is locked in Mate Wellbeing.")
+                return
+            }
+        }
+    }
+
     internal fun runScheduledChainInBackground(chainId: Long) {
         val app = application as MateApp
         scope.launch {

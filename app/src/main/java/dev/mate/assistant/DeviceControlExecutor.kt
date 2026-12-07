@@ -123,18 +123,24 @@ internal class DeviceControlExecutor(private val app: MateApp) {
         }
     }
 
-    private fun parseDurationSeconds(raw: String?): Int? {
-        if (raw.isNullOrBlank()) return null
-        val match = Regex("^(\\d+)\\s*(sec|second|seconds|min|minute|minutes|hr|hour|hours)$", RegexOption.IGNORE_CASE)
-            .matchEntire(raw.trim()) ?: return null
-        val n = match.groupValues[1].toIntOrNull() ?: return null
-        val mult = when {
-            match.groupValues[2].startsWith("sec", true) -> 1
-            match.groupValues[2].startsWith("min", true) -> 60
-            else -> 3600
+    companion object {
+        fun parseDurationMillis(raw: String?): Long? {
+            if (raw.isNullOrBlank()) return null
+            val match = Regex("^(\\d+)\\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)$", RegexOption.IGNORE_CASE)
+                .matchEntire(raw.trim()) ?: return null
+            val n = match.groupValues[1].toLongOrNull() ?: return null
+            val mult = when {
+                match.groupValues[2].startsWith("sec", true) -> 1_000L
+                match.groupValues[2].startsWith("min", true) -> 60_000L
+                match.groupValues[2].startsWith("hr", true) || match.groupValues[2].startsWith("h", true) -> 3_600_000L
+                else -> 86_400_000L
+            }
+            return (n * mult).takeIf { it > 0L }
         }
-        return (n * mult).takeIf { it in 1..86400 }
     }
+
+    private fun parseDurationSeconds(raw: String?): Int? =
+        parseDurationMillis(raw)?.div(1000L)?.toInt()?.takeIf { it in 1..86400 }
 
     private fun parseClockTime(raw: String?): Pair<Int, Int>? {
         if (raw.isNullOrBlank()) return null

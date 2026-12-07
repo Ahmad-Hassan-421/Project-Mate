@@ -185,7 +185,10 @@ internal class TasksExecutor(private val app: MateApp) {
             "list" -> {
                 val notes = dao.allNotes()
                 if (notes.isEmpty()) Reply("You have no saved notes.")
-                else Reply(notes.take(5).mapIndexed { i, n -> "${i + 1}. ${n.content}" }.joinToString(". ") + ".")
+                else Reply(notes.take(5).mapIndexed { i, n ->
+                    val prefix = if (n.title.isNotBlank()) "${n.title}: " else ""
+                    "${i + 1}. $prefix${n.content}"
+                }.joinToString(". ") + ".")
             }
             "search" -> {
                 val q = command.query?.trim().orEmpty()
@@ -193,11 +196,23 @@ internal class TasksExecutor(private val app: MateApp) {
                 if (hits.isEmpty()) Reply("No notes matched “$q”.", false)
                 else Reply(hits.take(5).joinToString(". ") { it.content } + ".")
             }
+            "append" -> {
+                val title = command.title?.trim().orEmpty()
+                val extra = command.content?.trim().orEmpty()
+                if (title.isBlank() || extra.isBlank()) return Reply("Specify both the note title and text to append.", false)
+                val target = dao.allNotes().firstOrNull {
+                    it.title.equals(title, true) || it.title.contains(title, true) || it.content.startsWith(title, true)
+                } ?: return Reply("No note matched “$title”.", false)
+                val updated = "${target.content}\n$extra".take(1000)
+                dao.updateNoteContent(target.id, updated)
+                app.memoryEngine.remember(type = "NOTE", content = if (target.title.isNotBlank()) "${target.title}: $updated" else updated, importanceScore = 0.85f)
+                Reply("Appended to note “${target.title.ifBlank { title }}”.")
+            }
             "delete" -> {
                 val q = command.query?.trim().orEmpty()
                 if (q.isBlank()) return Reply("Specify which note to delete.", false)
                 val all = dao.allNotes()
-                val matches = all.filter { it.content.contains(q, ignoreCase = true) }
+                val matches = all.filter { it.content.contains(q, ignoreCase = true) || it.title.contains(q, ignoreCase = true) }
                 val match = matches.singleOrNull()
                     ?: return Reply(if (matches.isEmpty()) "No note matched “$q”." else "Multiple notes matched “$q”. Be more specific.", false)
                 dao.deleteNote(match.id)
@@ -210,14 +225,16 @@ internal class TasksExecutor(private val app: MateApp) {
                     outcomeStatus = "Completed",
                     undoPayloadJson = JsonCodec.encode(mapOf("undoKind" to "note_delete", "content" to match.content))
                 )
-                Reply("Deleted note: ${match.content.take(60)}.")
+                Reply("Deleted note: ${match.title.ifBlank { match.content.take(60) }}.")
             }
             else -> {
+                val title = command.title?.trim().orEmpty()
                 val body = command.content?.trim().orEmpty()
                 if (body.isBlank()) return Reply("Say what to save in the note.", false)
                 val clipped = body.take(500)
-                val noteId = dao.insertNote(NoteEntity(content = clipped))
-                app.memoryEngine.remember(type = "NOTE", content = clipped, importanceScore = 0.8f)
+                val noteId = dao.insertNote(NoteEntity(content = clipped, title = title.take(100)))
+                val memText = if (title.isNotBlank()) "$title: $clipped" else clipped
+                app.memoryEngine.remember(type = "NOTE", content = memText, importanceScore = 0.8f)
                 app.autonomy.recordAudit(
                     toolId = "tasks.note",
                     actionSummary = "Saved note",
@@ -226,7 +243,7 @@ internal class TasksExecutor(private val app: MateApp) {
                     outcomeStatus = "Completed",
                     undoPayloadJson = JsonCodec.encode(mapOf("undoKind" to "note_create", "noteId" to noteId, "content" to clipped))
                 )
-                Reply("Saved note.")
+                Reply(if (title.isNotBlank()) "Created note “$title”." else "Saved note.")
             }
         }
     }

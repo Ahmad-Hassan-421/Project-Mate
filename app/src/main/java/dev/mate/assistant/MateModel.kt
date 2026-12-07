@@ -98,7 +98,8 @@ class MateApp : Application() {
                 MateTasksStore.MIGRATION_4_5,
                 MateTasksStore.MIGRATION_5_6,
                 MateTasksStore.MIGRATION_6_7,
-                MateTasksStore.MIGRATION_7_8
+                MateTasksStore.MIGRATION_7_8,
+                MateTasksStore.MIGRATION_8_9
             )
             .build()
     }

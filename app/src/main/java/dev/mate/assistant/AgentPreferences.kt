@@ -325,4 +325,28 @@ class AgentPreferences(context: Context) {
     var browserFallback: Boolean
         get() = store.getBoolean("browserFallback", false)
         set(value) { store.edit().putBoolean("browserFallback", value).apply(); notifyChanged() }
+    var agentPaused: Boolean
+        get() = store.getBoolean("agentPaused", false)
+        set(value) { store.edit().putBoolean("agentPaused", value).apply(); notifyChanged() }
+    var defaultAutonomyTier: String
+        get() = store.getString("defaultAutonomyTier", "T1") ?: "T1"
+        set(value) { store.edit().putString("defaultAutonomyTier", value).apply(); notifyChanged() }
+    var spendingAlertThreshold: Float
+        get() = store.getFloat("spendingAlertThreshold", 0f)
+        set(value) { store.edit().putFloat("spendingAlertThreshold", value.coerceAtLeast(0f)).apply(); notifyChanged() }
+    var focusUntilMs: Long
+        get() = store.getLong("focusUntilMs", 0L)
+        set(value) { store.edit().putLong("focusUntilMs", value).apply(); notifyChanged() }
+    var dndRestoreUntilMs: Long
+        get() = store.getLong("dndRestoreUntilMs", 0L)
+        set(value) { store.edit().putLong("dndRestoreUntilMs", value).apply(); notifyChanged() }
+    var dndPriorFilter: Int
+        get() = store.getInt("dndPriorFilter", -1)
+        set(value) { store.edit().putInt("dndPriorFilter", value).apply() }
+    var liveLocationUntilMs: Long
+        get() = store.getLong("liveLocationUntilMs", 0L)
+        set(value) { store.edit().putLong("liveLocationUntilMs", value).apply(); notifyChanged() }
+    var liveLocationContact: String
+        get() = store.getString("liveLocationContact", "").orEmpty()
+        set(value) { store.edit().putString("liveLocationContact", value).apply() }
 }

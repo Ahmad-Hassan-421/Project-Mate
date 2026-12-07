@@ -39,7 +39,10 @@ object SemanticIntentEngine {
         val noEndPunct = cleaned.replace(Regex("[.!?]+$"), "").trim()
         if (noEndPunct.isBlank()) return null
 
-        // 1. Offline calculator & unit conversion
+        // 0. 100-command pack (exact structured commands before generic fallbacks)
+        CommandPack100.parse(noEndPunct)?.let { return it }
+
+        // 1. Offline calculator, bill split & unit conversion
         if (OfflineCalculator.evaluate(noEndPunct) != null) {
             return AgentCommand.Calculate(noEndPunct)
         }

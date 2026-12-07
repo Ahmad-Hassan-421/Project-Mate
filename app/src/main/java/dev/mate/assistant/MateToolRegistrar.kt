@@ -68,7 +68,18 @@ internal object MateToolRegistrar {
                 uiNavigateTool(host),
                 uiReadTool(app, host),
                 uiGoalTool(app, host),
-                externalQueryTool(app, host)
+                externalQueryTool(app, host),
+                commsManageTool(app),
+                recurringTaskTool(app),
+                appUiActionTool(app),
+                deviceSystemTool(app),
+                agentControlTool(app),
+                calendarTool(app),
+                checklistTool(app),
+                mediaExtendedTool(app),
+                webMonitorTool(app),
+                financeTool(app),
+                wellbeingTool(app)
             )
         )
     }
@@ -261,7 +272,8 @@ internal object MateToolRegistrar {
                 ?: AgentCommand.Note(
                     action = params.string("action") ?: if (params.string("content") != null) "create" else "list",
                     content = params.string("content"),
-                    query = params.string("query")
+                    query = params.string("query"),
+                    title = params.string("title")
                 )
             return tasksExecutor.handleNote(cmd).toToolResult()
         }
@@ -782,6 +794,193 @@ internal object MateToolRegistrar {
                 host.openSlot("submit", controller.packages, controller)
                 ToolResult(true, "Question entered. Say enter to submit.", awaitingInput = true)
             }
+        }
+    }
+
+    private fun commsManageTool(app: MateApp) = object : AgentTool {
+        override val id = "comms.manage"
+        override val name = "Messaging Rules"
+        override val description = "Summarize unread messages, set auto-reply/mute rules, or forward messages."
+        override val capabilities = setOf("messaging_rules")
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.NATIVE_API
+        override val requiresForeground = false
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val cmd = params.rawMap()["command"] as? AgentCommand.MessagingRule
+                ?: AgentCommand.MessagingRule(params.string("kind") ?: "summarize_unread", params.string("target") ?: "all", params.string("app"), params.string("text"), params.string("timeSpec"), params.string("secondTarget"))
+            return ProductivityWellbeingExecutor(app).executeMessagingRule(app, cmd, ctx).toToolResult()
+        }
+    }
+
+    private fun recurringTaskTool(app: MateApp) = object : AgentTool {
+        override val id = "tasks.recurring"
+        override val name = "Recurring Automations"
+        override val description = "Schedule daily, weekly, interval, or conditional triggers."
+        override val capabilities = setOf("recurring")
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.NATIVE_API
+        override val requiresForeground = false
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val cmd = params.rawMap()["command"] as? AgentCommand.RecurringTask
+                ?: AgentCommand.RecurringTask(params.string("action") ?: "daily", params.string("task").orEmpty(), params.string("schedule"), params.string("trigger"))
+            return ProductivityWellbeingExecutor(app).executeRecurring(app, cmd).toToolResult()
+        }
+    }
+
+    private fun appUiActionTool(app: MateApp) = object : AgentTool {
+        override val id = "ui.app_action"
+        override val name = "App UI Actions"
+        override val description = "Post, react, save, copy, fill, share screen, or watch notifications."
+        override val capabilities = setOf("app_ui_action")
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.ACCESSIBILITY_UI_FALLBACK
+        override val requiresForeground = true
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val cmd = params.rawMap()["command"] as? AgentCommand.AppUiOp
+                ?: AgentCommand.AppUiOp(params.string("action") ?: "post", params.string("target"), params.string("app"), params.string("content"), params.string("field"))
+            return ProductivityWellbeingExecutor(app).executeAppUi(app, cmd).toToolResult()
+        }
+    }
+
+    private fun deviceSystemTool(app: MateApp) = object : AgentTool {
+        override val id = "device.system"
+        override val name = "System Controls & Telemetry"
+        override val description = "Toggle settings, volume channels, brightness, DND, sound profile, battery runtime, storage and RAM."
+        override val capabilities = setOf("system_controls")
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.NATIVE_API
+        override val requiresForeground = false
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val cmd = params.rawMap()["command"] as? AgentCommand.SystemSetting
+                ?: AgentCommand.SystemSetting(params.string("action") ?: "storage_ram", params.string("target") ?: "memory", params.string("state"), params.string("value"), params.string("until"))
+            return SystemAndMediaExecutor(app).executeSystem(app, cmd).toToolResult()
+        }
+    }
+
+    private fun agentControlTool(app: MateApp) = object : AgentTool {
+        override val id = "agent.control"
+        override val name = "Agent Reporting & Memory"
+        override val description = "Audit reports, mission summaries, recall/forget memory, pause/resume all, confirmation rules."
+        override val capabilities = setOf("agent_control")
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.NATIVE_API
+        override val requiresForeground = false
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val cmd = params.rawMap()["command"] as? AgentCommand.AgentControlOp
+                ?: AgentCommand.AgentControlOp(params.string("action") ?: "active_tasks", params.string("target"), params.string("detail"))
+            return ProductivityWellbeingExecutor(app).executeAgentControl(cmd).toToolResult()
+        }
+    }
+
+    private fun calendarTool(app: MateApp) = object : AgentTool {
+        override val id = "tasks.calendar"
+        override val name = "Calendar & Labeled Alarms"
+        override val description = "Add calendar events, read agenda, reschedule tasks, or set labeled alarms."
+        override val capabilities = setOf("calendar")
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.INTENT_OR_PROVIDER
+        override val requiresForeground = false
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val cmd = params.rawMap()["command"] as? AgentCommand.CalendarOp
+                ?: AgentCommand.CalendarOp(params.string("action") ?: "read_schedule", params.string("title"), params.string("dateSpec"), params.string("timeSpec"))
+            return ProductivityWellbeingExecutor(app).executeCalendar(app, cmd).toToolResult()
+        }
+    }
+
+    private fun checklistTool(app: MateApp) = object : AgentTool {
+        override val id = "tasks.list"
+        override val name = "Checklists"
+        override val description = "Manage named shopping and todo checklists."
+        override val capabilities = setOf("checklist")
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.NATIVE_API
+        override val requiresForeground = false
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val cmd = params.rawMap()["command"] as? AgentCommand.ListOp
+                ?: AgentCommand.ListOp(params.string("action") ?: "show_list", params.string("listName") ?: "shopping list", params.string("item"))
+            return ProductivityWellbeingExecutor(app).executeList(cmd).toToolResult()
+        }
+    }
+
+    private fun mediaExtendedTool(app: MateApp) = object : AgentTool {
+        override val id = "media.control"
+        override val name = "Media & Camera"
+        override val description = "Play specific media, capture screenshots, open camera, find/clean photos, or read aloud."
+        override val capabilities = setOf("media_extended")
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.INTENT_OR_PROVIDER
+        override val requiresForeground = false
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val cmd = params.rawMap()["command"] as? AgentCommand.MediaOp
+                ?: AgentCommand.MediaOp(params.string("action") ?: "toggle_playback", params.string("target"), params.string("app"), params.string("detail"), params.int("count"))
+            return SystemAndMediaExecutor(app).executeMedia(app, cmd, ctx).toToolResult()
+        }
+    }
+
+    private fun webMonitorTool(app: MateApp) = object : AgentTool {
+        override val id = "web.monitor"
+        override val name = "Web, Navigation & Monitoring"
+        override val description = "Navigation directions, URL summarization, translation, definitions, weather, and order tracking."
+        override val capabilities = setOf("web_monitor")
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.NATIVE_API
+        override val requiresForeground = false
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val cmd = params.rawMap()["command"] as? AgentCommand.WebMonitorOp
+                ?: AgentCommand.WebMonitorOp(params.string("action") ?: "directions", params.string("queryOrUrl").orEmpty(), params.string("target"), params.string("detail"))
+            return ProductivityWellbeingExecutor(app).executeWebMonitor(app, cmd).toToolResult()
+        }
+    }
+
+    private fun financeTool(app: MateApp) = object : AgentTool {
+        override val id = "tasks.finance"
+        override val name = "Finance & Budgeting"
+        override val description = "Log expenses/income, summarize spending, set bill reminders and budget thresholds."
+        override val capabilities = setOf("finance")
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.NATIVE_API
+        override val requiresForeground = false
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val cmd = params.rawMap()["command"] as? AgentCommand.FinanceOp
+                ?: AgentCommand.FinanceOp(params.string("action") ?: "summarize_spending", params.string("amount"), params.string("categoryOrSource"), params.string("timeframe"))
+            return ProductivityWellbeingExecutor(app).executeFinance(cmd).toToolResult()
+        }
+    }
+
+    private fun wellbeingTool(app: MateApp) = object : AgentTool {
+        override val id = "wellbeing.control"
+        override val name = "Focus, Wellbeing & Safety"
+        override val description = "Focus timers, app block/limit/lock rules, screen time reports, live location share, and SOS."
+        override val capabilities = setOf("wellbeing")
+        override val parameterSchema = ToolSchema()
+        override val riskTier = RiskTier.T1
+        override val executionLayer = ExecutionLayer.NATIVE_API
+        override val requiresForeground = false
+        override val requiresNetwork = false
+        override suspend fun execute(params: ToolParams, ctx: ToolExecutionContext): ToolResult {
+            val cmd = params.rawMap()["command"] as? AgentCommand.WellbeingOp
+                ?: AgentCommand.WellbeingOp(params.string("action") ?: "screen_time_report", params.string("target"), params.string("durationOrTime"))
+            return ProductivityWellbeingExecutor(app).executeWellbeing(app, cmd, ctx).toToolResult()
         }
     }
 }

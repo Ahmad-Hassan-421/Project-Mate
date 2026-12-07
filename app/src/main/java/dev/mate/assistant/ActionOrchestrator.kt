@@ -273,6 +273,10 @@ class ActionOrchestrator(private val app: MateApp) {
             if (service != null) service.pause() else cancel()
             return if (service == null) "Current tasks stopped. Voice activation is off." else "Paused. Resume from Mate."
         }
+        val isResumeAll = quickParsed is AgentCommand.AgentControlOp && quickParsed.action == "resume_all"
+        if (preferences.agentPaused && !isResumeAll) {
+            return "All agent actions are currently paused. Say or type “Resume all agent actions” to continue."
+        }
         app.schedulerRecovery.await()
         dao.find(requestId)?.let { return it.answer }
         if (!lock.tryLock()) {
@@ -344,7 +348,9 @@ class ActionOrchestrator(private val app: MateApp) {
                 }
                 try {
                     update(ExecutionState.UNDERSTANDING, "Auton 2.0 thinking…")
-                    val result = withTimeout(100000) {
+                    val stepCount = (parsed as? AgentCommand.Compound)?.actions?.size ?: 1
+                    val runTimeoutMs = (stepCount * 30_000L).coerceAtLeast(100_000L)
+                    val result = withTimeout(runTimeoutMs) {
                         val waiting = pending
                         val number = when (parsed) {
                             is AgentCommand.Select -> parsed.label?.let(::spokenNumber)
@@ -479,6 +485,9 @@ class ActionOrchestrator(private val app: MateApp) {
                     if (!preferences.privacyMode && !isPayload && !stagedGemini) {
                         app.memoryEngine.workingContext.recordObservation(parsed.javaClass.simpleName, result.body)
                         app.memoryEngine.captureFromUtterance(raw, result.body, requestId, outcome.verified)
+                        if (outcome.verified || outcome.dispatched || outcome == ExecutionOutcome.SCHEDULED) {
+                            lifetime.launch { CommandAutocompleteEngine.recordHabit(app, raw, isAutofill = false) }
+                        }
                     }
                     val presentation = when {
                         outcome.verified -> ExecutionState.COMPLETED

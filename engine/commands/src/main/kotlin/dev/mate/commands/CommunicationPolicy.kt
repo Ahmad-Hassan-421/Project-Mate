@@ -12,10 +12,13 @@ object CommunicationPolicy {
     private const val apps = "(?:whats ?app(?: business)?|signal|telegram|sms|messages|messenger)"
     private val messageStart = pattern("^(?:(?:on|via|using) $apps,?\\s+)?$verbs(?:\\s|$)")
     private val explicitApp = pattern("^(?:on|via|using) ($apps),?\\s+(.+)$")
+    private val messageOnAppColon = pattern("^$verbs\\s+([^:\"“”]+?)\\s+on\\s+([\\p{L}\\p{N}_ .-]{2,40}):\\s+(.+)$")
+    private val messageColon = pattern("^$verbs\\s+([^:\"“”]+?):\\s+(.+)$")
     private val messageTo = pattern("^send (?:a )?(?:whats ?app )?message to ([^\"“”]+?)\\s+saying\\s+(.+)$")
     private val namedMessage = pattern("^$verbs\\s+([^\"“”]+?)\\s+saying\\s+(.+)$")
     private val shortMessage = pattern("^$verbs\\s+([\\p{L}\\p{N}_.-]{1,40})\\s+(.+)$")
     private val callSequence = pattern("^(?:open|launch) whats ?app(?:, ?(?:and )?| and )(?:select|open|tap) (.+?)(?:, ?(?:and )?| and )(?:voice )?call[.!?]*$")
+    private val callOnApp = pattern("^(?:voice )?call\\s+(.+?)\\s+(?:on|via)\\s+([\\p{L}\\p{N}_ .-]{2,40})[.!?]*$")
     private val call = pattern("^(?:voice )?call (.+?)(?: on whats ?app)?[.!?]*$")
     private val contact = pattern("^open contact (.+?)[.!?]*$")
     private val dial = pattern("^dial (.+?)[.!?]*$")
@@ -37,6 +40,23 @@ object CommunicationPolicy {
         val body = appPrefix?.groupValues?.get(2) ?: input
         if (body.matches(pattern("^send (?:a )?(?:whats ?app )?message[.!?]*$")))
             return AgentCommand.Clarify("Who should receive the message, and what should it say?", setOf("recipient", "message"))
+        val colonAppMatch = if (!body.contains(" saying ", true)) messageOnAppColon.matchEntire(body) else null
+        if (colonAppMatch != null) {
+            val recipient = colonAppMatch.groupValues[1].trim()
+            val targetApp = colonAppMatch.groupValues[2].trim()
+            val literal = colonAppMatch.groupValues[3].trim()
+            val pkgOrApp = appPackage(targetApp) ?: targetApp
+            val cmd = AgentCommand.Communicate(CommunicationKind.Message, recipient, literal, pkgOrApp)
+            return if (validRequest(cmd)) cmd else AgentCommand.Clarify("Provide a single recipient and a non-empty message of up to 600 characters.")
+        }
+        val colonDirectMatch = if (!body.contains(" saying ", true)) messageColon.matchEntire(body) else null
+        if (colonDirectMatch != null) {
+            val recipient = colonDirectMatch.groupValues[1].trim()
+            val literal = colonDirectMatch.groupValues[2].trim()
+            val explicit = appPrefix?.groupValues?.get(1)
+            val cmd = AgentCommand.Communicate(CommunicationKind.Message, recipient, literal, explicit)
+            return if (validRequest(cmd)) cmd else AgentCommand.Clarify("Provide a single recipient and a non-empty message of up to 600 characters.")
+        }
         val match = messageTo.matchEntire(body) ?: message.matchEntire(body) ?: namedMessage.matchEntire(body) ?: shortMessage.matchEntire(body)
         if (match != null) {
             val recipient = match.groupValues[1].trim()
@@ -61,6 +81,13 @@ object CommunicationPolicy {
             }
         }
         callSequence.matchEntire(input)?.let { return AgentCommand.Communicate(CommunicationKind.VoiceCall, it.groupValues[1].trim()) }
+        callOnApp.matchEntire(input)?.let {
+            val name = it.groupValues[1].trim()
+            val targetApp = it.groupValues[2].trim()
+            val pkg = appPackage(targetApp) ?: targetApp
+            val kind = if (number.matches(name) && pkg.equals("phone", true)) CommunicationKind.Dial else CommunicationKind.VoiceCall
+            return AgentCommand.Communicate(kind, name, app = pkg)
+        }
         dial.matchEntire(input)?.let { return AgentCommand.Communicate(CommunicationKind.Dial, it.groupValues[1].trim()) }
         contact.matchEntire(input)?.let { return AgentCommand.Communicate(CommunicationKind.OpenContact, it.groupValues[1].trim()) }
         call.matchEntire(input)?.let {

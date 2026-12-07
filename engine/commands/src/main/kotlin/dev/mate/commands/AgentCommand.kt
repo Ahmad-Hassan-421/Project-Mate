@@ -24,13 +24,24 @@ sealed interface AgentCommand {
     data class Ban(val action: String, val kind: String, val target: String = "") : AgentCommand
     data class Calculate(val expression: String) : AgentCommand
     data class Reminder(val action: String, val text: String? = null, val timeSpec: String? = null) : AgentCommand
-    data class Note(val action: String, val content: String? = null, val query: String? = null) : AgentCommand
+    data class Note(val action: String, val content: String? = null, val query: String? = null, val title: String? = null) : AgentCommand
     data class Routine(val action: String, val name: String? = null, val stepsRaw: String? = null) : AgentCommand
     data class DeviceControl(val kind: String, val argument: String? = null) : AgentCommand
     data class Notifications(val action: String, val target: String? = null, val replyText: String? = null) : AgentCommand
     data class Alias(val action: String, val alias: String, val target: String? = null) : AgentCommand
     data class Goal(val objective: String, val targetLabel: String? = null, val scrollDirection: String? = null, val maxSteps: Int = 6) : AgentCommand
     data class CloudQuery(val prompt: String) : AgentCommand
+    data class MessagingRule(val kind: String, val target: String, val app: String? = null, val text: String? = null, val timeSpec: String? = null, val secondTarget: String? = null) : AgentCommand
+    data class RecurringTask(val action: String, val task: String, val schedule: String? = null, val trigger: String? = null) : AgentCommand
+    data class AppUiOp(val action: String, val target: String? = null, val app: String? = null, val content: String? = null, val field: String? = null) : AgentCommand
+    data class SystemSetting(val action: String, val target: String, val state: String? = null, val value: String? = null, val until: String? = null) : AgentCommand
+    data class AgentControlOp(val action: String, val target: String? = null, val detail: String? = null) : AgentCommand
+    data class CalendarOp(val action: String, val title: String? = null, val dateSpec: String? = null, val timeSpec: String? = null) : AgentCommand
+    data class ListOp(val action: String, val listName: String, val item: String? = null) : AgentCommand
+    data class MediaOp(val action: String, val target: String? = null, val app: String? = null, val detail: String? = null, val count: Int? = null) : AgentCommand
+    data class WebMonitorOp(val action: String, val queryOrUrl: String, val target: String? = null, val detail: String? = null) : AgentCommand
+    data class FinanceOp(val action: String, val amount: String? = null, val categoryOrSource: String? = null, val timeframe: String? = null) : AgentCommand
+    data class WellbeingOp(val action: String, val target: String? = null, val durationOrTime: String? = null) : AgentCommand
     data class Unknown(val explanation: String) : AgentCommand
     data object Submit : AgentCommand
     data object Back : AgentCommand
@@ -60,7 +71,9 @@ object AgentParser {
         return if (candidate is AgentCommand.Unknown) parsed else LocalParse(candidate, InterpretationProvider.HEURISTIC)
     }
 
-    private val compoundLookahead = "(?:open|launch|start|click|tap|press|select|choose|type|write|replace|scroll|swipe|go|enable|disable|check|uncheck|expand|collapse|close|search|read|back|home|enter|submit|repeat|stop|message|whatsapp|text|send|dial|remind|note|turn|pause|play|next|previous|volume|mute|unmute|ban|unban|add|remove|put|show|list)"
+    private val compoundLookahead = "(?:open|launch|start|click|tap|press|select|choose|type|write|replace|scroll|swipe|go|enable|disable|check|uncheck|expand|collapse|close|search|read|back|home|enter|submit|repeat|stop|message|whatsapp|text|send|dial|remind|note|turn|pause|play|next|previous|skip|volume|mute|unmute|ban|unban|add|remove|put|show|list|call|reply|summarize|auto-reply|block|unblock|forward|schedule|run|delete|resume|when|post|like|react|save|share|copy|fill|watch|toggle|set|switch|clear|restart|report|remember|recall|forget|ask|reschedule|create|append|take|find|translate|define|track|alert|get|convert|log|split|calculate|compute|scan|limit|dismiss|hide|lock|trigger)"
+    private val screenshotSaveGuard = Regex("^take\\s+(?:a\\s+)?screenshot$", RegexOption.IGNORE_CASE)
+    private val saveToGuard = Regex("^save\\s+(?:it\\s+)?to\\b", RegexOption.IGNORE_CASE)
     private val geminiQuestionCue = Regex("^(?:what|who|where|when|why|how|which|whether|if|information|details|meaning|definition|weather|news)\\b", RegexOption.IGNORE_CASE)
     private val scheduleFlags = setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     private val trailingSchedule = Regex("^(.+?)\\s+(${TimeScheduleParser.timeExpression})[.!?]*$", scheduleFlags)
@@ -68,7 +81,7 @@ object AgentParser {
     private val multiTimedBoundary = Regex("(${TimeScheduleParser.timeExpression})\\s*(?:,\\s*(?:(?:and then|then|and)\\s+)?|\\s*(?:;|\\n)\\s*|\\s+(?:and then|then|and)\\s+)(.+)$", scheduleFlags)
     private val unsupportedDelay = Regex("\\b(?:in|after|with)\\s+[\\p{L}\\d -]{1,32}\\s+(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?)\\b|\\bfrom now[.!?]*$", RegexOption.IGNORE_CASE)
     private val separator = Regex("(?:,\\s*(?:(?:and then|then|and)\\s+)?|\\s*(?:;|->)\\s*|\\s+(?:and then|then|and)\\s+)(?=$compoundLookahead\\b)", RegexOption.IGNORE_CASE)
-    private val literalHead = Regex("^(?:type|enter|input|write|dictate|append|replace|note|remember|take a note|add (?:a )?note|search|google|ask|cloud ai|tell me)\\b", RegexOption.IGNORE_CASE)
+    private val literalHead = Regex("^(?:type|enter|input|write|dictate|append|replace|note|remember|take a note|add (?:a )?note|create note|search|google|ask|cloud ai|tell me)\\b", RegexOption.IGNORE_CASE)
 
     fun splitChain(raw: String): List<String> {
         val steps = mutableListOf<String>()
@@ -86,8 +99,15 @@ object AgentParser {
                 }
             }
             if (closingQuote != null) continue
-            if (CommunicationPolicy.startsMessage(raw.substring(start))) break
-            steps.add(raw.substring(start, boundary.range.first).trim())
+            val before = raw.substring(start, boundary.range.first).trim()
+            val after = raw.substring(boundary.range.last + 1).trim()
+            if (screenshotSaveGuard.matches(before) && saveToGuard.containsMatchIn(after)) continue
+            if (before.equals("find", true) && after.matches(Regex("^(?:click|tap|select|press|open)\\b.*", RegexOption.IGNORE_CASE))) continue
+            if (before.startsWith("when ", true) && boundary.value.trimStart().startsWith(",")) continue
+            val seg = raw.substring(start)
+            if (CommunicationPolicy.startsMessage(seg) && seg.contains(" saying ", true) &&
+                !seg.contains('"') && !seg.contains('”') && !seg.contains(':')) break
+            steps.add(before)
             start = boundary.range.last + 1
         }
         return (steps + raw.substring(start).trim()).filter(String::isNotBlank)
@@ -106,7 +126,7 @@ object AgentParser {
     private fun splitTimedClauses(input: String): List<String> {
         val clauses = mutableListOf<String>()
         var remaining = input.trim()
-        while (remaining.isNotBlank() && clauses.size < 10) {
+        while (remaining.isNotBlank() && clauses.size < 500) {
             if (CommunicationPolicy.startsMessage(remaining) && remaining.contains(" saying ", true) &&
                 !(remaining.endsWith('"') || remaining.endsWith('”'))) break
             var match = multiTimedBoundary.find(remaining) ?: break
@@ -138,7 +158,7 @@ object AgentParser {
         val ordered = SpokenCommandPatterns.orderedSteps(body)
         if (ordered != null) onHeuristic()
         val steps = ordered?.flatMap(::splitChain) ?: splitChain(body)
-        if (steps.isEmpty() || steps.size > 40) return null
+        if (steps.isEmpty() || steps.size > 500) return null
         if (!isLeading) {
             val last = steps.last()
             if (CommunicationPolicy.startsMessage(last) && last.contains(" saying ", true) &&
@@ -184,14 +204,27 @@ object AgentParser {
         }
         CommandRegistry.exact(prepared)?.let { return it }
         SemanticIntentEngine.parseAlias(prepared)?.let { return it }
+        val prePieces = splitChain(prepared)
+        if (prePieces.size < 2) {
+            CommandPack100.parseTimedOrRecurring(prepared)?.let {
+                onHeuristic()
+                return it
+            }
+        }
         extractScheduledChain(prepared, onHeuristic)?.let { return it }
+        if (prePieces.size >= 2 && CommunicationPolicy.startsMessage(prePieces.first()) &&
+            (prePieces.first().contains(':') || prePieces.first().contains('"') || prePieces.first().contains('”'))) {
+            val commands = parseChainSteps(prePieces) { parseLocal(it, onHeuristic) }
+            commands.filterIsInstance<AgentCommand.Clarify>().firstOrNull()?.let { return it }
+            if (commands.none { it is AgentCommand.Unknown }) return AgentCommand.Compound(commands)
+        }
         val spoken = if (CommunicationPolicy.startsMessage(prepared) || literalHead.containsMatchIn(prepared)) null else
             SpokenCommandPatterns.interpret(prepared, ::parse)
         if (spoken != null) {
             onHeuristic()
             return spoken
         }
-        val lastStep = splitChain(prepared).lastOrNull().orEmpty()
+        val lastStep = prePieces.lastOrNull().orEmpty()
         if (CommunicationPolicy.startsMessage(lastStep) && !lastStep.contains(" saying ", true) &&
             !lastStep.contains('"') && !lastStep.contains('“') && unsupportedDelay.containsMatchIn(lastStep))
             return AgentCommand.Clarify("Specify a supported time, or put the exact message in quotes if the time words belong in it.")
@@ -201,6 +234,12 @@ object AgentParser {
             return it
         }
         if (CommunicationPolicy.startsMessage(prepared)) return AgentCommand.Clarify("Specify the recipient and the exact message. For a full name, put ‘saying’ before the message.", setOf("recipient or message"))
+        if (prePieces.size < 2) {
+            CommandPack100.parse(prepared)?.let {
+                onHeuristic()
+                return it
+            }
+        }
         val flags = setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         Regex("^in (.+?) (?:enter|type|write|input) (.+)$", flags).matchEntire(prepared)?.let {
             return AgentCommand.Type(it.groupValues[2], field = it.groupValues[1])
@@ -266,12 +305,14 @@ object AgentParser {
             "search", "google", "search google" -> return AgentCommand.Search(null)
             "check", "see", "view", "look for", "tell me", "i want to know" -> return AgentCommand.Gemini(null)
         }
-        val pieces = splitChain(prepared)
-        if (pieces.size > 40) return AgentCommand.Unknown("Use at most forty actions in one workflow.")
-        if (pieces.size in 2..40) {
+        val pieces = prePieces
+        if (pieces.size >= 2) {
             val commands = parseChainSteps(pieces) { parseLocal(it, onHeuristic) }
             commands.filterIsInstance<AgentCommand.Clarify>().firstOrNull()?.let { return it }
             if (commands.none { it is AgentCommand.Unknown }) return AgentCommand.Compound(commands)
+            if (commands.all { it is AgentCommand.Unknown }) {
+                return AgentCommand.Unknown("I couldn’t identify a supported instruction. Say help for examples.")
+            }
             return AgentCommand.Clarify("One of the steps is unclear. Give each action separately or specify a supported sequence.")
         }
         Regex("^search (?:here|this app)(?: for)? (.+)$", RegexOption.IGNORE_CASE)

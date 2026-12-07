@@ -51,7 +51,7 @@ class RoomMigrationAndBackupTest {
 
         val migrated = tasksHelper.runMigrationsAndValidate(
             dbName,
-            8,
+            9,
             true,
             MateTasksStore.MIGRATION_1_2,
             MateTasksStore.MIGRATION_2_3,
@@ -59,7 +59,8 @@ class RoomMigrationAndBackupTest {
             MateTasksStore.MIGRATION_4_5,
             MateTasksStore.MIGRATION_5_6,
             MateTasksStore.MIGRATION_6_7,
-            MateTasksStore.MIGRATION_7_8
+            MateTasksStore.MIGRATION_7_8,
+            MateTasksStore.MIGRATION_8_9
         )
 
         migrated.query("SELECT title FROM reminders").use { c ->
@@ -82,7 +83,8 @@ class RoomMigrationAndBackupTest {
                 MateTasksStore.MIGRATION_4_5,
                 MateTasksStore.MIGRATION_5_6,
                 MateTasksStore.MIGRATION_6_7,
-                MateTasksStore.MIGRATION_7_8
+                MateTasksStore.MIGRATION_7_8,
+                MateTasksStore.MIGRATION_8_9
             )
             .build()
         try {

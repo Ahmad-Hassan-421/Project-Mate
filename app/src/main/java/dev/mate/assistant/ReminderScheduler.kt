@@ -254,6 +254,14 @@ internal object ReminderScheduler {
         if (reply.outcome.waiting) {
             rearmDeadline(context, chain)
             hasWaitingChains = true
+        } else if (chain.recurrenceRule.isNotBlank() && !chain.paused) {
+            val zone = runCatching { ZoneId.of(chain.timeZone) }.getOrDefault(ZoneId.systemDefault())
+            val nextAt = ProductivityWellbeingExecutor(app).computeNextFromRule(chain.recurrenceRule, System.currentTimeMillis(), zone)
+            if (nextAt != null && nextAt > System.currentTimeMillis()) {
+                val updated = chain.copy(triggerAtMs = nextAt, status = "Scheduled", expiresAtMs = 0L, lastOutput = reply.body)
+                dao.updateChain(updated)
+                scheduleChain(app, updated)
+            }
         }
         if (shouldNotify && status != chain.status) {
             val details = if (app.preferences.privacyMode) status else reply.body

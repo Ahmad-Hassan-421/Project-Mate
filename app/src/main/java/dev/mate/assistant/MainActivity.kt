@@ -322,6 +322,11 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                 else -> {
                     val messages = rows.filter { it.threadId == thread }
                     val pendingGemini by app.orchestrator.pendingGeminiOffer.collectAsState()
+                    val commandHabits by app.tasksStore.tasks().observeCommandHabits().collectAsState(emptyList())
+                    val autocompleteItems = remember(input, commandHabits) {
+                        if (app.preferences.privacyMode) emptyList()
+                        else CommandAutocompleteEngine.suggest(input, commandHabits, limit = 5)
+                    }
                     val list = rememberLazyListState()
                     LaunchedEffect(messages.size, thread, pendingGemini) { if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex) }
 
@@ -442,6 +447,15 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                     }
 
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                    if (autocompleteItems.isNotEmpty() && !busy) {
+                        PulseAutocompleteBar(
+                            items = autocompleteItems,
+                            onSelect = { item ->
+                                input = item.fullPrompt.take(1200)
+                                scope.launch { CommandAutocompleteEngine.recordHabit(app, item.title, isAutofill = true) }
+                            }
+                        )
+                    }
                     Surface(
                         color = MateSlate,
                         shape = RoundedCornerShape(20.dp),
@@ -454,8 +468,8 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                         ) {
                             OutlinedTextField(
                                 value = input,
-                                onValueChange = { input = it.take(300) },
-                                placeholder = { Text("Ask Mate anything…") },
+                                onValueChange = { input = it.take(1200) },
+                                placeholder = { Text("Ask Mate anything, or chain commands with “and”…") },
                                 modifier = Modifier.fillMaxWidth().testTag("pulse_input"),
                                 enabled = !busy,
                                 maxLines = 3,
@@ -494,6 +508,60 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                                 ) { Text(if (busy) "…" else "Send") }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PulseAutocompleteBar(
+    items: List<dev.mate.commands.CommandAutocompleteItem>,
+    onSelect: (dev.mate.commands.CommandAutocompleteItem) -> Unit
+) {
+    Surface(
+        color = MateSlate,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.24f)),
+        modifier = Modifier.fillMaxWidth().testTag("pulse_autocomplete")
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            items.forEachIndexed { idx, item ->
+                Surface(
+                    onClick = { onSelect(item) },
+                    color = Color.Transparent,
+                    modifier = Modifier.fillMaxWidth().testTag("autocomplete_item_$idx")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                item.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                item.subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            item.category,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (item.category == "Learned") MateMint else MateCyan
+                        )
                     }
                 }
             }
