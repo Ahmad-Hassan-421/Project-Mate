@@ -430,7 +430,7 @@ class BroVoiceService : Service() {
         if (::local.isInitialized) local.close()
         tone?.release()
         app.diagnostics.clearTranscript()
-        serviceJob.complete()
+        serviceJob.cancel()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

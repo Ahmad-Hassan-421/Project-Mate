@@ -64,7 +64,7 @@ internal class ContextTriggerBus(private val app: MateApp) {
                 }
             },
             filter,
-            ContextCompat.RECEIVER_EXPORTED
+            ContextCompat.RECEIVER_NOT_EXPORTED
         )
         ensurePeriodicSweepScheduled()
     }
@@ -85,6 +85,7 @@ internal class ContextTriggerBus(private val app: MateApp) {
             delay(400)
             val locked = app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
             if (!locked) {
+                DndRestorer.restoreIfExpired(app)
                 ReminderScheduler.resumeDueChains(app)
                 app.orchestrator.resumePendingDagGraphs(app)
                 emit(ContextTriggerEvent(TriggerType.SCREEN_UNLOCK))
@@ -123,6 +124,7 @@ internal class ContextTriggerBus(private val app: MateApp) {
     }
 
     suspend fun runPeriodicSweep(nowMs: Long = System.currentTimeMillis()) {
+        DndRestorer.restoreIfExpired(app, nowMs)
         ReminderScheduler.resumeDueChains(app)
         val dao = app.tasksStore.tasks()
         // 1. Check commitments due within 60 minutes
@@ -180,13 +182,17 @@ internal class MissionManager(private val app: MateApp) {
     private val _suggestions = MutableStateFlow<List<MissionSuggestion>>(emptyList())
     val suggestions: StateFlow<List<MissionSuggestion>> = _suggestions.asStateFlow()
 
-    private val budget by lazy {
-        AttentionBudgetManager(
-            maxNudgesPerHour = app.preferences.maxProactiveNudgesPerHour,
-            quietStartHour = app.preferences.quietStartHour,
-            quietEndHour = app.preferences.quietEndHour
-        )
-    }
+    private val attentionBudget = AttentionBudgetManager()
+
+    /** Re-reads user settings on every access so Quiet Hours and nudge caps apply without a restart. */
+    private val budget: AttentionBudgetManager
+        get() = attentionBudget.also {
+            it.configure(
+                maxNudgesPerHour = app.preferences.maxProactiveNudgesPerHour,
+                quietStartHour = app.preferences.quietStartHour,
+                quietEndHour = app.preferences.quietEndHour
+            )
+        }
 
     @Volatile private var lastMorningBriefDay: LocalDate? = null
     @Volatile private var lastEveningBriefDay: LocalDate? = null
@@ -347,6 +353,14 @@ internal class MissionManager(private val app: MateApp) {
         val today = LocalDate.now()
         if (kind == "MORNING_BRIEF" && lastMorningBriefDay == today) return null
         if (kind == "EVENING_WRAP" && lastEveningBriefDay == today) return null
+        if (kind == "MORNING_BRIEF" || kind == "EVENING_WRAP") {
+            // The in-memory day marker is lost on process restart; the database is the source of truth.
+            val startOfDay = today.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+            if (dao.briefingCountSince(kind, startOfDay) > 0) {
+                if (kind == "MORNING_BRIEF") lastMorningBriefDay = today else lastEveningBriefDay = today
+                return null
+            }
+        }
 
         val since = nowMs - 12L * 3_600_000L
         val intercepted = dao.bannedCallRecordsSince(since)

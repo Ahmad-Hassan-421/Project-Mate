@@ -164,13 +164,22 @@ internal object ReminderScheduler {
             launch,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val privacy = (context.applicationContext as? MateApp)?.preferences?.privacyMode == true
+        // The lock screen only ever shows the generic version; Privacy Mode also hides the text in the shade.
+        val lockScreenVersion = Notification.Builder(context, channel.id)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle(title)
+            .setContentText("Details hidden on the lock screen")
+            .build()
         val notification = Notification.Builder(context, channel.id)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle(title)
-            .setContentText(body)
+            .setContentText(if (privacy) "Open Mate to view details." else body)
             .setContentIntent(open)
             .setOnlyAlertOnce(true)
             .setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(lockScreenVersion)
             .build()
         nm.notify(notifyId, notification)
     }
@@ -289,6 +298,7 @@ class ReminderReceiver : BroadcastReceiver() {
             Intent.ACTION_USER_PRESENT -> {
                 app.triggerBus.onUnlockOrScreenOn()
             }
+            DndRestorer.ACTION_DND_RESTORE -> DndRestorer.restoreIfExpired(app)
             ReminderScheduler.ACTION_REMINDER_DUE -> {
                 val id = intent.getLongExtra("reminder_id", 0L)
                 val title = intent.getStringExtra("reminder_title").orEmpty().ifBlank { "Reminder" }

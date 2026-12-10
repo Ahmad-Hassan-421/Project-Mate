@@ -37,19 +37,37 @@ class MateApp : Application() {
         val started = System.currentTimeMillis()
         triggerBus.start()
         writes.launch {
-            BrainBackupManager(this@MateApp).recoverAliasRestore()
-            store.exchanges().interruptOldRequests(WAITING, started)
-            store.exchanges().recover()
-            tasksStore.tasks().upcomingReminders(started).forEach { ReminderScheduler.schedule(this@MateApp, it) }
-            tasksStore.tasks().upcomingChains(started).forEach { ReminderScheduler.scheduleChain(this@MateApp, it) }
-            ReminderScheduler.rearmWaitingDeadlines(this@MateApp)
-            autonomy.migrateLegacyFastCommunication()
-            schedulerRecovery.await()
-            autonomy.expireTimedOutApprovals(started)
-            ReminderScheduler.resumeDueChains(this@MateApp)
-            orchestrator.resumePendingDagGraphs(this@MateApp)
-            memoryEngine.scheduleBackgroundConsolidation()
-            missions.refreshSuggestions(started)
+            // Each recovery step is isolated: one failing step must neither crash the app on launch
+            // nor stop the remaining steps (reminders, chains, approvals) from being restored.
+            suspend fun step(name: String, block: suspend () -> Unit) {
+                try {
+                    block()
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (failure: Exception) {
+                    android.util.Log.w("MateStartup", "Recovery step '$name' failed: ${failure.javaClass.simpleName}")
+                }
+            }
+            step("alias restore") { BrainBackupManager(this@MateApp).recoverAliasRestore() }
+            step("exchanges") {
+                store.exchanges().interruptOldRequests(WAITING, started)
+                store.exchanges().recover()
+            }
+            step("reminders") {
+                tasksStore.tasks().upcomingReminders(started).forEach { ReminderScheduler.schedule(this@MateApp, it) }
+            }
+            step("chains") {
+                tasksStore.tasks().upcomingChains(started).forEach { ReminderScheduler.scheduleChain(this@MateApp, it) }
+                ReminderScheduler.rearmWaitingDeadlines(this@MateApp)
+            }
+            step("do not disturb") { DndRestorer.rearm(this@MateApp) }
+            step("legacy trust migration") { autonomy.migrateLegacyFastCommunication() }
+            step("scheduler recovery") { schedulerRecovery.await() }
+            step("approval expiry") { autonomy.expireTimedOutApprovals(started) }
+            step("due chains") { ReminderScheduler.resumeDueChains(this@MateApp) }
+            step("dag resume") { orchestrator.resumePendingDagGraphs(this@MateApp) }
+            step("memory consolidation") { memoryEngine.scheduleBackgroundConsolidation() }
+            step("suggestions") { missions.refreshSuggestions(started) }
         }
     }
     fun saveFinalResult(

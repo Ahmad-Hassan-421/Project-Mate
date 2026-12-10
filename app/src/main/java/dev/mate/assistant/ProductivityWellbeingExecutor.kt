@@ -2,7 +2,6 @@ package dev.mate.assistant
 
 import android.Manifest
 import android.app.AppOpsManager
-import android.app.NotificationManager
 import android.app.usage.UsageStatsManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -577,13 +576,9 @@ internal class ProductivityWellbeingExecutor(private val app: MateApp) {
                 val durMs = DeviceControlExecutor.parseDurationMillis(cmd.durationOrTime) ?: 1_800_000L
                 val untilMs = System.currentTimeMillis() + durMs
                 app.preferences.focusUntilMs = untilMs
-                val nm = context.getSystemService(NotificationManager::class.java)
-                if (nm?.isNotificationPolicyAccessGranted == true) {
-                    app.preferences.dndPriorFilter = nm.currentInterruptionFilter
-                    nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
-                    app.preferences.dndRestoreUntilMs = untilMs
-                }
-                Reply("Started Focus Mode until ${ReminderScheduler.formatTrigger(untilMs)}.")
+                val muted = DndRestorer.begin(context, app, untilMs)
+                val note = if (muted) "" else " Grant Do Not Disturb access in Android Settings so Focus Mode can also silence notifications."
+                Reply("Started Focus Mode until ${ReminderScheduler.formatTrigger(untilMs)}.$note")
             }
             "app_block_until", "app_limit_daily", "app_lock_auth" -> {
                 val appName = cmd.target ?: return Reply("Specify which app to manage.", false)
@@ -641,7 +636,9 @@ internal class ProductivityWellbeingExecutor(private val app: MateApp) {
                 Reply("Dismissed $count notification(s) from $target.")
             }
             "hide_lockscreen_sensitive" -> {
-                runCatching { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_ASSISTANT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                val lockscreenSettings = if (android.os.Build.VERSION.SDK_INT >= 29) Settings.ACTION_NOTIFICATION_ASSISTANT_SETTINGS
+                    else Settings.ACTION_SECURITY_SETTINGS
+                runCatching { context.startActivity(Intent(lockscreenSettings).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                     .onFailure { runCatching { context.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }
                 Reply("Opened Android lock-screen notification privacy settings. Mate Privacy Mode also hides transcripts & payloads.")
             }

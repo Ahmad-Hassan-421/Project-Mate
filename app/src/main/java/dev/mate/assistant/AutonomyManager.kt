@@ -372,11 +372,19 @@ internal class AutonomyManager(private val app: MateApp) {
         val oncePi = actionPendingIntent(req.id, "ONCE", notifId * 10 + 1)
         val rejectPi = actionPendingIntent(req.id, "REJECT", notifId * 10 + 3)
 
+        val privacy = app.preferences.privacyMode
+        val lockScreenVersion = Notification.Builder(app, CHANNEL_APPROVALS)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle("Approval needed (${req.riskTier})")
+            .setContentText("Unlock to review the request.")
+            .build()
         val builder = Notification.Builder(app, CHANNEL_APPROVALS)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setContentTitle("Approval needed (${req.riskTier}): ${req.title}")
-            .setContentText(req.summary)
+            .setContentTitle(if (privacy) "Approval needed (${req.riskTier})" else "Approval needed (${req.riskTier}): ${req.title}")
+            .setContentText(if (privacy) "Open Mate to review the request." else req.summary)
             .setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(lockScreenVersion)
             .addAction(Notification.Action.Builder(null, "Approve Once", oncePi).build())
 
         if (req.riskTier != RiskTier.T3.name) {

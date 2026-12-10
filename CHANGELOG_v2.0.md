@@ -1,5 +1,21 @@
 # Mate Agent changelog
 
+## Unreleased (post 2.1.0 review pass)
+
+Full findings list: [docs/REVIEW_FINDINGS_2026-12.md](docs/REVIEW_FINDINGS_2026-12.md).
+
+- **Fixed:** timed Do Not Disturb and Focus Mode now switch back automatically (precise alarm, app start, boot, unlock and the 15-minute sweep). Previously the restore time was stored but never used. The saved prior filter is no longer overwritten by a second enable, and a filter the user changed meanwhile is left alone.
+- **Fixed:** start-up recovery steps are isolated, so one failing step can no longer crash the app on every launch or skip the remaining recovery.
+- **Fixed:** Quiet Hours and the hourly nudge cap now take effect immediately instead of after a process restart.
+- **Fixed:** photo search and screenshot clean-up could never obtain their media permission because it was not declared in the manifest.
+- **Fixed:** a failed accessibility screenshot now returns an error reply instead of silently cancelling the command; empty MediaStore rows are removed.
+- **Fixed:** "clear background apps" enumerates launcher apps (visible on Android 11+) instead of an almost empty package list.
+- **Fixed:** morning and evening briefings are no longer duplicated after a restart; the voice service cancels its coroutines on destroy; the welcome screen shows the real version.
+- **Security:** `PhoneCallReceiver` requires the sender to hold `READ_PHONE_STATE`; the boot receiver is no longer exported; system-broadcast receivers are `RECEIVER_NOT_EXPORTED`.
+- **Privacy:** approval and reminder notifications use private lock-screen visibility with a generic public version, and Privacy Mode hides their text in the shade. Approve and Reject buttons no longer appear on a secure lock screen.
+- **Added:** GitHub Actions CI (unit tests and lint), regression tests for the budget re-configuration and DND policy, and a repaired `scripts/test-offline.ps1`.
+- **Docs:** README now states Room schema v9.
+
 ## 2.1.0 (build 32)
 
 - Workflow and schedule results distinguish verified completion, dispatch, review, permission waits, expiry and uncertainty. Durable claims and stable workflow IDs prevent replay after interruptions.
