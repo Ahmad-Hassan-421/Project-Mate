@@ -75,7 +75,7 @@ class MainActivity : ComponentActivity() {
                             MateDotShell()
                         } else {
                             Column(Modifier.padding(28.dp), verticalArrangement = Arrangement.Center) {
-                                Text("MATE  /  DOT v2.0", style = MaterialTheme.typography.labelLarge, color = MateCyan)
+                                Text("MATE  /  DOT v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.labelLarge, color = MateCyan)
                                 Text("Meet Mate", style = MaterialTheme.typography.displayMedium)
                                 Spacer(Modifier.height(16.dp))
                                 Text("Offline-first Auton 2.0 mobile agent with 3-layer memory, resumable DAG workflows, Quiet Guard, and zero-trust network gating.")

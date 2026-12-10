@@ -31,10 +31,25 @@ data class PulseBriefingSummary(
  * global hourly proactive nudge caps, and batched Pulse Briefings.
  */
 class AttentionBudgetManager(
-    private val maxNudgesPerHour: Int = 3,
-    private val quietStartHour: Int = 22,
-    private val quietEndHour: Int = 7
+    maxNudgesPerHour: Int = 3,
+    quietStartHour: Int = 22,
+    quietEndHour: Int = 7
 ) {
+    @Volatile private var maxNudgesPerHour = maxNudgesPerHour
+    @Volatile private var quietStartHour = quietStartHour
+    @Volatile private var quietEndHour = quietEndHour
+
+    /**
+     * Applies changed user settings without discarding the nudge history or queued digest items.
+     * Callers invoke this before each evaluation so Settings changes take effect immediately.
+     */
+    @Synchronized
+    fun configure(maxNudgesPerHour: Int, quietStartHour: Int, quietEndHour: Int) {
+        this.maxNudgesPerHour = maxNudgesPerHour.coerceAtLeast(1)
+        this.quietStartHour = quietStartHour.coerceIn(0, 23)
+        this.quietEndHour = quietEndHour.coerceIn(0, 23)
+    }
+
     private val nudgeTimestamps = ArrayDeque<Long>()
     private val queuedDigestItems = mutableListOf<BatchedBriefingItem>()
 

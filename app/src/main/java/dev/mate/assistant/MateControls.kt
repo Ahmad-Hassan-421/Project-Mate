@@ -101,7 +101,7 @@ class MateControls : AccessibilityService() {
             this,
             receiver,
             IntentFilter(Intent.ACTION_USER_PRESENT),
-            androidx.core.content.ContextCompat.RECEIVER_EXPORTED
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
         )
         unlockReceiver = receiver
     }

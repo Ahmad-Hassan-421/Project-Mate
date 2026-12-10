@@ -858,6 +858,9 @@ interface TasksDao {
     @Insert
     suspend fun insertBriefing(briefing: PulseBriefingEntity): Long
 
+    @Query("SELECT COUNT(*) FROM pulse_briefings WHERE kind = :kind AND createdAt >= :since")
+    suspend fun briefingCountSince(kind: String, since: Long): Int
+
     @Query("UPDATE pulse_briefings SET dismissed = 1 WHERE id = :id")
     suspend fun dismissBriefing(id: Long)
 

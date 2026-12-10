@@ -35,6 +35,7 @@ import java.time.ZoneId
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Executes System Settings, Connectivity, Storage/RAM, Battery Runtime,
@@ -137,22 +138,23 @@ internal class SystemAndMediaExecutor(private val app: MateApp) {
         }
         val enable = state != "off"
         if (enable) {
-            app.preferences.dndPriorFilter = nm.currentInterruptionFilter
-            nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
-            if (!untilSpec.isNullOrBlank()) {
-                val now = System.currentTimeMillis()
-                val targetMs = TimeScheduleParser.parseTimeSpec(untilSpec, now, ZoneId.systemDefault())
+            val now = System.currentTimeMillis()
+            val targetMs = if (untilSpec.isNullOrBlank()) 0L else {
+                TimeScheduleParser.parseTimeSpec(untilSpec, now, ZoneId.systemDefault())
                     .takeIf { it > now }
                     ?: TimeScheduleParser.parseTimeSpec("at $untilSpec", now, ZoneId.systemDefault())
-                if (targetMs > now) {
-                    app.preferences.dndRestoreUntilMs = targetMs
-                    return Reply("Turned Do Not Disturb on until ${ReminderScheduler.formatTrigger(targetMs)}.")
-                }
             }
-            return Reply("Turned Do Not Disturb on.")
+            if (!DndRestorer.begin(context, app, targetMs)) {
+                return Reply("Android blocked changing Do Not Disturb right now.", false)
+            }
+            return if (targetMs > now) {
+                Reply("Turned Do Not Disturb on until ${ReminderScheduler.formatTrigger(targetMs)}.")
+            } else if (!untilSpec.isNullOrBlank()) {
+                Reply("Turned Do Not Disturb on, but I could not read the end time “$untilSpec”, so it stays on until you turn it off.")
+            } else Reply("Turned Do Not Disturb on.")
         } else {
             nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
-            app.preferences.dndRestoreUntilMs = 0L
+            DndRestorer.clear(context, app)
             return Reply("Turned Do Not Disturb off.")
         }
     }
@@ -206,14 +208,17 @@ internal class SystemAndMediaExecutor(private val app: MateApp) {
         val am = context.getSystemService(ActivityManager::class.java)
             ?: return Reply("ActivityManager unavailable.", false)
         val before = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }.availMem
-        val installed = context.packageManager.getInstalledApplications(0)
+        // getInstalledApplications() is filtered by package visibility on Android 11+; launcher apps are declared in <queries>.
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val userApps = context.packageManager.queryIntentActivities(launcher, 0)
+            .mapNotNull { it.activityInfo?.applicationInfo }
+            .filter { it.packageName != context.packageName && (it.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) == 0 }
+            .distinctBy { it.packageName }
         var requested = 0
-        for (appInfo in installed) {
-            if (appInfo.packageName != context.packageName && (appInfo.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) == 0) {
-                runCatching {
-                    am.killBackgroundProcesses(appInfo.packageName)
-                    requested++
-                }
+        for (appInfo in userApps) {
+            runCatching {
+                am.killBackgroundProcesses(appInfo.packageName)
+                requested++
             }
         }
         app.resources.enforceDiscipline(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
@@ -331,21 +336,36 @@ internal class SystemAndMediaExecutor(private val app: MateApp) {
             return Reply("Accessibility screenshot capture requires Android 11+.", false)
         }
         val cleanFolder = folder.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().ifBlank { "Mate" }
-        val bitmap = captureScreenshotApi30(context, controls)
+        val bitmap = try {
+            captureScreenshotApi30(context, controls)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (failure: Exception) {
+            return Reply("Android could not capture the screen (${failure.message ?: "unknown error"}). Try again.", false)
+        }
         return withContext(Dispatchers.IO) {
-            val name = "Mate_${System.currentTimeMillis()}.png"
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, name)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/$cleanFolder")
+            try {
+                val name = "Mate_${System.currentTimeMillis()}.png"
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/$cleanFolder")
+                }
+                val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return@withContext Reply("Could not create MediaStore destination.", false)
+                val saved = runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    } == true
+                }.getOrDefault(false)
+                if (!saved) {
+                    runCatching { context.contentResolver.delete(uri, null, null) }
+                    return@withContext Reply("The screenshot could not be written to storage.", false)
+                }
+                Reply("Saved screenshot to Pictures/$cleanFolder/$name.")
+            } finally {
+                bitmap.recycle()
             }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: return@withContext Reply("Could not create MediaStore destination.", false)
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-            }
-            bitmap.recycle()
-            Reply("Saved screenshot to Pictures/$cleanFolder/$name.")
         }
     }
 
@@ -359,11 +379,13 @@ internal class SystemAndMediaExecutor(private val app: MateApp) {
                     override fun onSuccess(screenshot: android.accessibilityservice.AccessibilityService.ScreenshotResult) {
                         val wrapped = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
                         val soft = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                        wrapped?.recycle()
                         screenshot.hardwareBuffer.close()
-                        if (soft != null) cont.resume(soft) else cont.cancel(IllegalStateException("Empty screenshot"))
+                        if (soft != null) cont.resume(soft)
+                        else cont.resumeWithException(IllegalStateException("Empty screenshot"))
                     }
                     override fun onFailure(errorCode: Int) {
-                        cont.cancel(IllegalStateException("Screenshot failed ($errorCode)"))
+                        cont.resumeWithException(IllegalStateException("Screenshot failed ($errorCode)"))
                     }
                 }
             )

@@ -31,6 +31,7 @@ internal object BootRecoveryCoordinator {
         ReminderScheduler.rearmWaitingDeadlines(app)
 
         app.triggerBus.ensurePeriodicSweepScheduled()
+        DndRestorer.rearm(app)
 
         val keyLocked = app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
         ReminderScheduler.resumeDueChains(app)
