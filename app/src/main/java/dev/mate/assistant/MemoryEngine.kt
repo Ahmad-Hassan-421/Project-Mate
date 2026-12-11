@@ -302,10 +302,17 @@ internal class MemoryEngine(private val app: MateApp) {
         if (lower.startsWith("remember ") || lower.startsWith("my ") || lower.contains("prefer ")) {
             val type = if (lower.contains("prefer")) "PREFERENCE" else "FACT"
             remember(type = type, content = rawInput, importanceScore = 0.85f)
-        } else if (rawInput.length >= 12 && !lower.startsWith("what time") && !lower.startsWith("check battery")) {
+        } else if (rawInput.length >= 12 && !lower.startsWith("what time") && !lower.startsWith("check battery") &&
+            !isMemoryManagement(lower, replyText)) {
             remember(type = "EPISODE", content = "${rawInput.take(120)} -> ${replyText.take(160)}", importanceScore = 0.45f)
         }
     }
+
+    /** Recall/forget exchanges must not be stored as episodes, or later recalls echo (and nest) their own output. */
+    private fun isMemoryManagement(lowerInput: String, reply: String): Boolean =
+        lowerInput.startsWith("recall ") || lowerInput.startsWith("forget ") ||
+            lowerInput.startsWith("what do you remember") ||
+            reply.startsWith("Recalled for") || reply.startsWith("Removed ")
 
     suspend fun buildPromptContext(query: String): Pair<List<String>, List<String>> {
         if (app.preferences.privacyMode) return emptyList<String>() to emptyList()

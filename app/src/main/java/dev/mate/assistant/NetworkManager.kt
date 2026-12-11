@@ -5,6 +5,7 @@ import dev.mate.tools.LlmCompletionRequest
 import dev.mate.tools.LlmInferenceProvider
 import dev.mate.tools.GeminiRestClient
 import dev.mate.tools.GeminiUsageLimitReached
+import dev.mate.tools.GroqFailoverClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -58,6 +59,20 @@ internal class NetworkManager(private val app: MateApp) {
 
     fun geminiPermitted(): Boolean = app.preferences.geminiConsent && !app.preferences.privacyMode && !app.preferences.geminiOffline &&
         currentMode() == NetworkMode.ALLOWLISTED_CONNECTORS && GeminiRestClient.HOST in allowlistedHosts()
+
+    fun groqPermitted(): Boolean = app.preferences.geminiConsent && app.preferences.groqFailoverEnabled &&
+        !app.preferences.privacyMode && !app.preferences.geminiOffline &&
+        currentMode() == NetworkMode.ALLOWLISTED_CONNECTORS && GroqFailoverClient.HOST in allowlistedHosts()
+
+    val groqFailover = GroqFailoverClient(
+        send = { request ->
+            if (request.authorizationCheck?.invoke() == false) throw NetworkBlockedException("Groq failover is disabled by policy.")
+            app.geminiBrain.trackRequest { httpClient.execute(request) }
+        },
+        keyProvider = app.preferences::readGroqApiKey,
+        policyPermits = ::groqPermitted,
+        modelProvider = { app.preferences.groqModel }
+    )
 
     fun cancelGeminiRequests() {
         policyChanges.incrementAndGet()

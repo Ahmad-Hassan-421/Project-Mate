@@ -294,7 +294,7 @@ internal class ProductivityWellbeingExecutor(private val app: MateApp) {
                 val topic = cmd.target.orEmpty()
                 val chunks = app.memoryEngine.recallSemantic(topic, topK = 5)
                 val notes = dao.allNotes().filter { it.content.contains(topic, true) || it.title.contains(topic, true) }
-                val parts = (chunks.map { it.record.content } + notes.map { it.content }).distinct().take(5)
+                val parts = (chunks.map { it.record.content }.filterNot { it.startsWith("recall ", true) || it.startsWith("forget ", true) || it.contains("Recalled for") } + notes.map { it.content }).distinct().take(5)
                 if (parts.isEmpty()) Reply("Nothing matched “$topic” in memory or notes.")
                 else Reply("Recalled for “$topic”: " + parts.joinToString(" | "))
             }
@@ -322,7 +322,7 @@ internal class ProductivityWellbeingExecutor(private val app: MateApp) {
             }
             "pause_all" -> {
                 app.preferences.agentPaused = true
-                app.orchestrator.cancel()
+                app.orchestrator.cancel(includeRunning = false)
                 BroVoiceService.active?.pause()
                 Reply("Paused all agent background nudges, voice listening, and active tasks.")
             }

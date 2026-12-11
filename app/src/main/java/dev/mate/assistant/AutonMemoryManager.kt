@@ -31,7 +31,8 @@ internal class AutonMemoryManager(private val app: MateApp) {
             registeredToolIds = { toolRegistry.all().mapTo(hashSetOf()) { it.id } },
             appPermitted = { !AppAccessPolicy.blocksName(it) && !AppAccessPolicy.blocksPackage(it.lowercase(java.util.Locale.ROOT)) },
             primaryModel = { app.preferences.geminiModel },
-            reasoningMode = { app.preferences.geminiReasoning }
+            reasoningMode = { app.preferences.geminiReasoning },
+            failoverClient = app.network.groqFailover
         )
     }
 
@@ -190,6 +191,7 @@ internal class AutonMemoryManager(private val app: MateApp) {
             val prior = pendingUnknownPhrase
             if (prior != null && now - pendingUnknownAt <= 90_000L &&
                 AutonReasoner.normalizePattern(rawInput) != prior &&
+                isPlausibleRephrase(prior, AutonReasoner.normalizePattern(rawInput)) &&
                 command !is AgentCommand.Utility &&
                 command != AgentCommand.Stop &&
                 command != AgentCommand.StopReading
@@ -269,4 +271,31 @@ internal class AutonMemoryManager(private val app: MateApp) {
             stateLabel.value = "Adapted"
         }
     }
+}
+
+/**
+ * A failed/unknown phrase is only "corrected" by a follow-up that actually resembles it (shared words or a small
+ * typo distance). Without this, any unrelated successful command typed within 90s taught the app a wrong mapping.
+ */
+internal fun isPlausibleRephrase(prior: String, next: String): Boolean {
+    val a = prior.split(' ').filter { it.isNotBlank() }.toSet()
+    val b = next.split(' ').filter { it.isNotBlank() }.toSet()
+    if (a.isEmpty() || b.isEmpty()) return false
+    val jaccard = a.intersect(b).size.toDouble() / a.union(b).size
+    if (jaccard >= 0.34) return true
+    val maxLen = maxOf(prior.length, next.length)
+    return editDistance(prior, next) <= maxOf(3, maxLen / 4)
+}
+
+private fun editDistance(x: String, y: String): Int {
+    var prev = IntArray(y.length + 1) { it }
+    for (i in 1..x.length) {
+        val cur = IntArray(y.length + 1)
+        cur[0] = i
+        for (j in 1..y.length) {
+            cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + if (x[i - 1] == y[j - 1]) 0 else 1)
+        }
+        prev = cur
+    }
+    return prev[y.length]
 }

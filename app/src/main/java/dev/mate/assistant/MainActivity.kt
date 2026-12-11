@@ -150,6 +150,7 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
     var menu by remember { mutableStateOf(false) }
     var history by remember { mutableStateOf<HistorySection?>(null) }
     var setup by remember { mutableStateOf(false) }
+    var cloudHub by remember { mutableStateOf(false) }
 
     BackHandler(destination != "Pulse") {
         destination = when (destination) {
@@ -166,6 +167,9 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
             onOpenChat = { chosen -> history = null; thread = chosen; input = ""; destination = "Pulse" },
             onOpenMissions = { history = null; destination = "Missions" }
         )
+    }
+    if (cloudHub) {
+        CloudWorkspaceSheet(app) { cloudHub = false }
     }
     if (setup) AlertDialog(
         onDismissRequest = { setup = false },
@@ -253,6 +257,7 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                                 Text("⋮", style = MaterialTheme.typography.titleLarge)
                             }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                DropdownMenuItem(text = { Text("Cloud & Failover Hub") }, onClick = { menu = false; cloudHub = true })
                                 DropdownMenuItem(text = { Text("History") }, onClick = { menu = false; history = HistorySection.CHATS })
                                 DropdownMenuItem(text = { Text("Generate briefing") }, onClick = {
                                     menu = false

@@ -25,6 +25,7 @@ class CommandUnderstandingRouter(
     private val appPermitted: (String) -> Boolean,
     private val primaryModel: () -> GeminiModel = { GeminiModel.HYDROGEN },
     private val reasoningMode: () -> GeminiReasoningMode = { GeminiReasoningMode.ADAPTIVE },
+    private val failoverClient: GroqFailoverClient? = null,
     private val recordResult: (GeminiModel, GeminiUsage?, GeminiFailure?) -> Unit = { _, _, _ -> }
 ) {
     suspend fun route(original: String, local: CommandInterpretation?, onSending: suspend () -> Unit = {}): GeminiRoute {
@@ -66,7 +67,11 @@ class CommandUnderstandingRouter(
         reasoning: GeminiReasoningMode,
         onSending: suspend () -> Unit
     ): GeminiRestResult {
-        val result = client.generate(model, input.complex, instruction, input.text, schema, reasoning, onSending)
+        val result = if (failoverClient != null) {
+            failoverClient.generateWithFailover(client, model, input.complex, instruction, input.text, schema, reasoning, onSending)
+        } else {
+            client.generate(model, input.complex, instruction, input.text, schema, reasoning, onSending)
+        }
         if (result is GeminiRestResult.Failed) recordResult(model, null, result.reason)
         return result
     }

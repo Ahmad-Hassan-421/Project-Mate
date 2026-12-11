@@ -233,7 +233,7 @@ internal object MateToolRegistrar {
         override val capabilities = setOf("reminder")
         override val parameterSchema = ToolSchema(
             listOf(
-                ToolParamSpec("action", ParamType.STRING, required = false, enumValues = listOf("create", "list", "complete", "delete")),
+                ToolParamSpec("action", ParamType.STRING, required = false, enumValues = listOf("create", "add", "list", "complete", "delete")),
                 ToolParamSpec("text", ParamType.STRING, required = false),
                 ToolParamSpec("timeSpec", ParamType.STRING, required = false)
             )
@@ -257,7 +257,7 @@ internal object MateToolRegistrar {
         override val capabilities = setOf("note")
         override val parameterSchema = ToolSchema(
             listOf(
-                ToolParamSpec("action", ParamType.STRING, required = false, enumValues = listOf("create", "list", "search", "delete")),
+                ToolParamSpec("action", ParamType.STRING, required = false, enumValues = listOf("create", "add", "append", "list", "search", "delete")),
                 ToolParamSpec("content", ParamType.STRING, required = false),
                 ToolParamSpec("query", ParamType.STRING, required = false)
             )

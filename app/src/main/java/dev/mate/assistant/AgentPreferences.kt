@@ -29,6 +29,7 @@ class AgentPreferences(context: Context) {
     private val vault = ApiKeyVault(credentialStorage, AndroidCredentialCipher("mate_lan_api_key_v1"))
     private val geminiVault = ApiKeyVault(credentialStorage, AndroidCredentialCipher("mate_gemini_api_key_v1"))
     private val geminiCredential = "geminiApiKey"
+    private val groqCredential = "groqApiKey"
     private val lanCredential = "remoteLlmApiKey"
     private val credentialLock = Any()
     private var legacyCleanupFailed = false
@@ -257,6 +258,43 @@ class AgentPreferences(context: Context) {
     internal fun saveGeminiApiKey(key: String): Boolean {
         if (key.trim().let { it.length > 160 || it.any { ch -> ch.code !in 33..126 } }) return false
         val saved = geminiVault.set(geminiCredential, key)
+        onNetworkPolicyChanged?.invoke()
+        notifyChanged()
+        return saved
+    }
+    var cloudSyncEnabled: Boolean
+        get() = store.getBoolean("cloudSyncEnabled", false)
+        set(value) {
+            if (cloudSyncEnabled == value) return
+            store.edit().putBoolean("cloudSyncEnabled", value).apply()
+            onNetworkPolicyChanged?.invoke()
+            notifyChanged()
+        }
+    var backendUrl: String
+        get() = store.getString("backendUrl", "").orEmpty()
+        set(value) {
+            val clean = value.trim().trimEnd('/')
+            if (backendUrl == clean) return
+            store.edit().putString("backendUrl", clean).apply()
+            onNetworkPolicyChanged?.invoke()
+            notifyChanged()
+        }
+    var groqFailoverEnabled: Boolean
+        get() = store.getBoolean("groqFailoverEnabled", true)
+        set(value) { store.edit().putBoolean("groqFailoverEnabled", value).apply(); notifyChanged() }
+    var groqModel: String
+        get() = store.getString("groqModel", dev.mate.tools.GroqFailoverClient.DEFAULT_MODEL) ?: dev.mate.tools.GroqFailoverClient.DEFAULT_MODEL
+        set(value) { store.edit().putString("groqModel", value.trim().ifEmpty { dev.mate.tools.GroqFailoverClient.DEFAULT_MODEL }).apply(); notifyChanged() }
+    internal val groqCredentialStatus get() = geminiVault.status(groqCredential)
+    internal fun readGroqApiKey(): String = try {
+        geminiVault.read(groqCredential)
+    } catch (error: CredentialUnavailable) {
+        notifyChanged()
+        throw error
+    }
+    internal fun saveGroqApiKey(key: String): Boolean {
+        if (key.trim().let { it.length > 160 || it.any { ch -> ch.code !in 33..126 } }) return false
+        val saved = geminiVault.set(groqCredential, key)
         onNetworkPolicyChanged?.invoke()
         notifyChanged()
         return saved

@@ -91,6 +91,7 @@ class MateApp : Application() {
     internal val triggerBus by lazy { ContextTriggerBus(this) }
     internal val missions by lazy { MissionManager(this) }
     internal val network by lazy { NetworkManager(this) }
+    internal val cloudSync by lazy { CloudSyncClient(this, network.httpClient) }
     internal val geminiBrain by lazy { GeminiBrainManager(this) }
     internal val resources by lazy { ResourceGovernor(this) }
     internal val v3Seams by lazy { dev.mate.sync.V3ExpansionBindings() }

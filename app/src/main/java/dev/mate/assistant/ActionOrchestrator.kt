@@ -183,7 +183,8 @@ class ActionOrchestrator(private val app: MateApp) {
         MateControls.active?.explorer?.hide()
     }
 
-    fun cancel() {
+    /** [includeRunning] = false lets a command stop everything else without cancelling itself (e.g. "pause all agent actions"). */
+    fun cancel(includeRunning: Boolean = true) {
         val waiting = pending
         cancelling = true
         preview = ""
@@ -197,7 +198,7 @@ class ActionOrchestrator(private val app: MateApp) {
         MateControls.active?.contextualTasks?.clear()
         MateControls.active?.assistantPanel?.dismissTemporary()
         waiting?.owner?.let { id -> lifetime.launch { dao.finish(id, "Cancelled.", false, "Cancelled", "") } }
-        running?.cancel(CancellationException("Stopped by user"))
+        if (includeRunning) running?.cancel(CancellationException("Stopped by user"))
         MateControls.active?.showExecution(null)
         state.value = ExecutionState.CANCELLED
         description.value = "Stopped"

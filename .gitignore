@@ -32,11 +32,24 @@ app/src/main/assets/wake-model/
 app/src/main/assets/espeak-ng-data/
 app/src/main/jniLibs/
 
-# Local machine, IDE & signing files
+# Local machine, IDE, Python, Node & signing files
 local.properties
+.env
+.env.local
+.env.*.local
 .idea/
 *.iml
 .DS_Store
 Thumbs.db
 *.keystore
 *.jks
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+web/node_modules/
+web/.next/
+web/out/
+*.tsbuildinfo
+cli/.venv/
+backend/.venv/

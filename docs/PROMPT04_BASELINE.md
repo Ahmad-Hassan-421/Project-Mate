@@ -1,9 +1,0 @@
-# Prompt 04 baseline — 2026-11-04
-
-The existing project is Mate 0.5.0, Kotlin/Compose, Android API 26–34. The unchanged baseline passed `:engine:commands:test :app:assembleDebug` (`prompt04-baseline.log`). Thirteen command tests passed in the previous release; Prompt 03 device evidence remains in its report. A C51 running Android 14 was connected through ADB at inspection time.
-
-Reusable components: `MateControls` is the single accessibility service; `AccessibilityEngine` handles current application windows, editing, semantic selection and proportional gestures; `ActionOrchestrator` serializes and records work with Room v2. `QueryControllers` operates the real Google/Gemini apps. `QuietWakeListener`, `VoiceSession`, `BroVoiceService` and `MateSpeaker` handle wake waiting, recognition and offline male speech. Compose already has a drawer, settings, history and activity steps. Tests include pure command tests, a controlled editor/gesture fixture, app probes and service-level voice tests.
-
-Gaps observed: selection uses exact/word/resource matching without composite fuzzy scores; screen metadata has no reusable structured snapshot; no discovery inventory, numbered mapping or Explorer panel; normal follow-up is hardcoded to 5,000 ms in BroVoiceService. Provider errors return to wake waiting early and the original command watchdog measures before microphone readiness. The existing 20-second speech watchdog can truncate a longer utterance. Current compound splitting does not accept comma-separated actions.
-
-Prompt 04 extends these components. The user's existing instruction to block Android Settings remains in force, so Settings examples are excluded. Bro and Hey Mate remain accepted wake phrases. No provider keys, duplicate service, cloud vision dependency or new network permission is required for accessibility-tree discovery.
