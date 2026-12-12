@@ -271,7 +271,7 @@ class AgentPreferences(context: Context) {
             notifyChanged()
         }
     var backendUrl: String
-        get() = store.getString("backendUrl", "").orEmpty()
+        get() = store.getString("backendUrl", DEFAULT_BACKEND_URL)?.ifBlank { DEFAULT_BACKEND_URL } ?: DEFAULT_BACKEND_URL
         set(value) {
             val clean = value.trim().trimEnd('/')
             if (backendUrl == clean) return
@@ -279,6 +279,10 @@ class AgentPreferences(context: Context) {
             onNetworkPolicyChanged?.invoke()
             notifyChanged()
         }
+
+    companion object {
+        const val DEFAULT_BACKEND_URL = "https://mate-agent-api.onrender.com"
+    }
     var groqFailoverEnabled: Boolean
         get() = store.getBoolean("groqFailoverEnabled", true)
         set(value) { store.edit().putBoolean("groqFailoverEnabled", value).apply(); notifyChanged() }

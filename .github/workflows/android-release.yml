@@ -1,0 +1,103 @@
+name: Android APK Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "engine/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+      - ".github/workflows/android-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-apk:
+    name: Build & Publish Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Provide SDK location
+        run: echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      - name: Accept SDK licenses and install platform
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Cache persistent CI signing keystore
+        id: cache-keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/mate-release.jks
+          key: mate-ci-keystore-v1
+
+      - name: Prepare signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > ~/.android/mate-release.jks
+          elif [ ! -f ~/.android/mate-release.jks ]; then
+            keytool -genkey -v -keystore ~/.android/mate-release.jks \
+              -storepass mate_ci_release_pass -alias mate_ci_alias \
+              -keypass mate_ci_release_pass -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Mate Agent, O=Mate, C=US"
+          fi
+
+      - name: Build & sign APK
+        env:
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          VER_CODE=$((100 + GITHUB_RUN_NUMBER))
+          VER_NAME="2.1.${GITHUB_RUN_NUMBER}"
+          echo "VER_CODE=$VER_CODE" >> "$GITHUB_ENV"
+          echo "VER_NAME=$VER_NAME" >> "$GITHUB_ENV"
+          ./gradlew --no-daemon :app:assembleRelease \
+            -PandroidVersionCode="$VER_CODE" \
+            -PandroidVersionName="$VER_NAME"
+
+          RAW_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ ! -f "$RAW_APK" ]; then
+            RAW_APK=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          fi
+          ALIAS="${ANDROID_KEY_ALIAS:-mate_ci_alias}"
+          SPASS="${ANDROID_KEYSTORE_PASS:-mate_ci_release_pass}"
+          KPASS="${ANDROID_KEY_PASS:-$SPASS}"
+          mkdir -p dist
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name "zipalign" | sort -V | tail -n 1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          "$ZIPALIGN" -f -p 4 "$RAW_APK" "dist/aligned.apk"
+          "$APKSIGNER" sign --ks ~/.android/mate-release.jks --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$SPASS" --key-pass "pass:$KPASS" \
+            --out "dist/MateAgent-v${VER_NAME}.apk" "dist/aligned.apk"
+          "$APKSIGNER" verify "dist/MateAgent-v${VER_NAME}.apk"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "v${{ env.VER_NAME }}"
+          name: "Mate Agent v${{ env.VER_NAME }}"
+          body: |
+            Automated GitHub Actions Android build.
+            versionCode=${{ env.VER_CODE }}
+            versionName=${{ env.VER_NAME }}
+          files: dist/MateAgent-v${{ env.VER_NAME }}.apk
+          make_latest: true

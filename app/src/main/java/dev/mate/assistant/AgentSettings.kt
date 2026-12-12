@@ -266,6 +266,48 @@ internal fun AgentSettings(onFeatures: () -> Unit, onClose: () -> Unit) {
         SettingsGroup("General") {
             OutlinedButton(onClick = onFeatures, modifier = Modifier.fillMaxWidth()) { Text("Features") }
             Text(stringResource(R.string.mate_version, BuildConfig.VERSION_NAME), style = MaterialTheme.typography.bodyMedium)
+            val updateState by app.updater.state.collectAsState()
+            Text(
+                "Build ${BuildConfig.VERSION_CODE} · In-app updates via GitHub Actions",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            when (val u = updateState) {
+                AppUpdateState.Idle -> Unit
+                AppUpdateState.Checking -> Text("Checking GitHub Releases…", style = MaterialTheme.typography.bodySmall, color = MateCyan)
+                is AppUpdateState.UpToDate -> Text("You are on the latest build (v${u.currentVersion} · #${u.currentCode}).", style = MaterialTheme.typography.bodySmall, color = MateMint)
+                is AppUpdateState.Available -> {
+                    Text("New release available: ${u.release.tagName} (Build ${u.release.versionCode})", style = MaterialTheme.typography.bodySmall, color = MateMint)
+                    Button(
+                        onClick = { scope.launch { app.updater.downloadAndInstall(u.release) } },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Download & Install ${u.release.tagName}") }
+                }
+                is AppUpdateState.Downloading -> {
+                    Text("Downloading ${u.assetName} (${u.progressPct}%)…", style = MaterialTheme.typography.bodySmall, color = MateCyan)
+                    LinearProgressIndicator(progress = { u.progressPct / 100f }, modifier = Modifier.fillMaxWidth())
+                }
+                is AppUpdateState.PermissionRequired -> {
+                    Text("Allow 'Install unknown apps' for MATE, then tap Install.", style = MaterialTheme.typography.bodySmall, color = MateAmber)
+                    Button(
+                        onClick = { app.updater.launchInstall(u.apkFile, u.versionName) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Retry Install v${u.versionName}") }
+                }
+                is AppUpdateState.ReadyToInstall -> {
+                    Text("Installer opened for v${u.versionName}.", style = MaterialTheme.typography.bodySmall, color = MateMint)
+                }
+                is AppUpdateState.Error -> {
+                    Text(u.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            }
+            FilledTonalButton(
+                onClick = { scope.launch { app.updater.checkForUpdates(allowEnableNetwork = true) } },
+                enabled = !privacyOn && updateState !is AppUpdateState.Checking && updateState !is AppUpdateState.Downloading,
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Check for updates" }
+            ) {
+                Text(if (privacyOn) "Check for updates (Privacy Mode ON)" else "Check for updates")
+            }
             if ((app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                 SettingToggle("Voice diagnostics", diagnostics, "Shows timing and stage names for this process.") { diagnostics = it; app.diagnostics.enabled = it }
                 if (diagnostics && !prefs.privacyMode) stages.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }

@@ -39,7 +39,10 @@ internal fun CloudWorkspaceSheet(
     val prefs = app.preferences
     val prefRevision by prefs.revision.collectAsState()
 
-    var section by remember { mutableStateOf("Tasks") } // Tasks | Make | Approvals | Setup
+    var section by remember { mutableStateOf("Chat") } // Chat | Tasks | Make | Approvals | Setup
+    var cloudPrompt by remember { mutableStateOf("") }
+    var cloudReplies by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var cloudBusy by remember { mutableStateOf(false) }
     var backendDraft by remember(prefRevision) { mutableStateOf(prefs.backendUrl) }
     var groqKeyDraft by remember { mutableStateOf("") }
     var groqModelDraft by remember(prefRevision) { mutableStateOf(prefs.groqModel) }
@@ -69,7 +72,7 @@ internal fun CloudWorkspaceSheet(
         text = {
             Column(Modifier.fillMaxWidth().heightIn(max = 460.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf("Tasks", "Make", "Approvals", "Setup").forEach { tab ->
+                    listOf("Chat", "Tasks", "Make", "Approvals", "Setup").forEach { tab ->
                         FilterChip(
                             selected = section == tab,
                             onClick = { section = tab },
@@ -78,10 +81,71 @@ internal fun CloudWorkspaceSheet(
                     }
                 }
 
+                if (!cloudState.connected) {
+                    FilledTonalButton(
+                        onClick = {
+                            prefs.cloudSyncEnabled = true
+                            prefs.backendUrl = backendDraft.ifBlank { AgentPreferences.DEFAULT_BACKEND_URL }
+                            if (prefs.networkMode == NetworkMode.OFFLINE_ONLY.name) {
+                                prefs.networkMode = NetworkMode.ALLOWLISTED_CONNECTORS.name
+                            }
+                            runCatching { URI(prefs.backendUrl).host?.lowercase() }.getOrNull()?.let(app.network::addAllowlistedHost)
+                            scope.launch {
+                                val res = app.cloudSync.refresh()
+                                statusMsg = res.lastSyncSummary
+                            }
+                        },
+                        enabled = !prefs.privacyMode,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(if (prefs.privacyMode) "Privacy Mode ON (Offline)" else "One-Tap Connect Cloud API") }
+                }
+
                 statusMsg?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MateCyan) }
 
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f, fill = false)) {
                     when (section) {
+                        "Chat" -> {
+                            item {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = cloudPrompt,
+                                        onValueChange = { cloudPrompt = it },
+                                        label = { Text("Ask Cloud Agent (Gemini + Groq Failover)") },
+                                        placeholder = { Text("/status, /brief, or ask any task...") },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        maxLines = 3
+                                    )
+                                    Button(
+                                        enabled = cloudPrompt.isNotBlank() && !cloudBusy && cloudState.connected,
+                                        onClick = {
+                                            val q = cloudPrompt.trim()
+                                            cloudPrompt = ""
+                                            cloudBusy = true
+                                            scope.launch {
+                                                try {
+                                                    val ans = app.cloudSync.sendCloudMessage(q) ?: "No reply (check connection)."
+                                                    cloudReplies = listOf(q to ans) + cloudReplies
+                                                } finally { cloudBusy = false }
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text(if (cloudBusy) "Sending…" else "Send to Cloud") }
+                                }
+                            }
+                            items(cloudReplies) { (q, a) ->
+                                Surface(
+                                    color = MateSlate,
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.dp, MateSurfaceHigh),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text("You: $q", style = MaterialTheme.typography.labelMedium, color = MateCyan)
+                                        Text(a, style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                            }
+                        }
                         "Tasks" -> {
                             if (tasks.isEmpty()) {
                                 item {
