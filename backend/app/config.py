@@ -13,11 +13,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 def _find_env_file() -> str | None:
-    for candidate in (
-        Path.cwd() / ".env",
-        Path(__file__).resolve().parents[2] / ".env",
-        Path(__file__).resolve().parents[3] / ".env",
-    ):
+    resolved = Path(__file__).resolve()
+    candidates = [Path.cwd() / ".env", *(parent / ".env" for parent in resolved.parents)]
+    for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
     return None
@@ -116,7 +114,8 @@ class Settings(BaseSettings):
                 return None
         path = Path(raw)
         if not path.is_absolute():
-            root = Path(__file__).resolve().parents[2]
+            parents = Path(__file__).resolve().parents
+            root = parents[2] if len(parents) > 2 else parents[-1]
             path = root / raw
         if path.is_file():
             try:

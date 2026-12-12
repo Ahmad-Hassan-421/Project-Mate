@@ -336,3 +336,15 @@ def test_supabase_pooler_url_normalization():
     assert "pgbouncer" not in norm
     assert "channel_binding" not in norm
     assert "ssl=require" in norm
+
+
+def test_config_shallow_container_path_and_fcm_json(monkeypatch):
+    from pathlib import Path
+    from app import config as cfg_mod
+
+    # Simulate Docker container depth (/app/app/config.py -> only 3 parents) without IndexError
+    monkeypatch.setattr(cfg_mod, "__file__", "/app/app/config.py")
+    _ = cfg_mod._find_env_file()
+    s = cfg_mod.Settings(fcm_service_account_json='{"type":"service_account","project_id":"demo-fcm"}')
+    parsed = s.load_fcm_service_account()
+    assert parsed is not None and parsed["project_id"] == "demo-fcm"
