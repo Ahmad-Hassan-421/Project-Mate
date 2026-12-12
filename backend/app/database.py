@@ -27,6 +27,8 @@ def build_engine(database_url: str | None = None) -> AsyncEngine:
         kwargs["pool_pre_ping"] = True
         kwargs["pool_size"] = 5
         kwargs["max_overflow"] = 10
+        if "pooler.supabase.com" in url or ":6543" in url:
+            kwargs["connect_args"] = {"statement_cache_size": 0}
     return create_async_engine(url, **kwargs)
 
 

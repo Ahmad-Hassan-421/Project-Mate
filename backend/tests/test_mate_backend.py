@@ -323,3 +323,13 @@ def test_cli_and_sandbox_worker_smoke():
     sbx_mod = importlib.util.module_from_spec(sbx_spec)
     sbx_spec.loader.exec_module(sbx_mod)
     assert sbx_mod.healthz()["status"] == "ok"
+
+
+def test_supabase_pooler_url_normalization():
+    from app.config import normalize_database_url
+    raw = "postgresql://postgres.abc:secret@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require&channel_binding=require"
+    norm = normalize_database_url(raw)
+    assert norm.startswith("postgresql+asyncpg://")
+    assert "pgbouncer" not in norm
+    assert "channel_binding" not in norm
+    assert "ssl=require" in norm

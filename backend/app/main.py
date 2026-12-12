@@ -105,7 +105,16 @@ async def _background_tick() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    await init_db()
+    try:
+        await init_db()
+    except Exception as exc:
+        print(
+            f"[MATE STARTUP ERROR] Database initialization failed: {type(exc).__name__}: {exc}. "
+            "If using Supabase on Render Free Tier, ensure your project is unpaused and use the IPv4 Session/Transaction Pooler URI "
+            "(*.pooler.supabase.com) instead of the IPv6-only db.<ref>.supabase.co host.",
+            flush=True,
+        )
+        raise
 
     if not scheduler.running:
         scheduler.add_job(_background_tick, "interval", minutes=15, id="proactive_poll", replace_existing=True)

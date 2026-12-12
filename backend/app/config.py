@@ -48,13 +48,16 @@ def normalize_database_url(raw: str) -> str:
     if url.startswith("postgresql+asyncpg://"):
         parsed = urlparse(url)
         query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-        # asyncpg uses ssl=require rather than libpq's sslmode=require
-        if "sslmode" in query:
-            sslmode = query.pop("sslmode")
-            if sslmode and sslmode != "disable":
-                query["ssl"] = "require"
-        query.pop("channel_binding", None)
-        url = urlunparse(parsed._replace(query=urlencode(query)))
+        # asyncpg uses ssl=require rather than libpq's sslmode / pgbouncer flags
+        ssl_val = query.pop("ssl", None)
+        sslmode = query.pop("sslmode", None)
+        if ssl_val:
+            clean_query = {"ssl": ssl_val}
+        elif sslmode and sslmode != "disable":
+            clean_query = {"ssl": "require"}
+        else:
+            clean_query = {}
+        url = urlunparse(parsed._replace(query=urlencode(clean_query)))
     return url
 
 
