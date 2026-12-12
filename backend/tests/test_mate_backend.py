@@ -300,6 +300,9 @@ async def test_slash_commands_and_fastapi_endpoints(db_session):
         h = await client.get("/healthz")
         assert h.status_code == 200
         assert h.json()["status"] == "ok"
+        assert (await client.head("/healthz")).status_code == 200
+        assert (await client.get("/")).status_code == 200
+        assert (await client.head("/")).status_code == 200
 
         ws = await client.get("/api/workspace")
         assert ws.status_code == 200

@@ -287,7 +287,12 @@ class RegisterFcmReq(BaseModel):
 
 
 # --- Health & Diagnostics ---
-@app.get("/healthz")
+@app.api_route("/", methods=["GET", "HEAD"])
+async def root_status() -> dict[str, Any]:
+    return {"service": "Mate Agent API", "status": "ok", "health": "/healthz"}
+
+
+@app.api_route("/healthz", methods=["GET", "HEAD"])
 async def healthz() -> dict[str, Any]:
     """UptimeRobot health endpoint verifying API + active LLM router + Redis mode."""
     cfg = get_settings()
