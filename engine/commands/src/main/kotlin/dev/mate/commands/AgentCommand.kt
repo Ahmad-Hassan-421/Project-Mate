@@ -205,12 +205,6 @@ object AgentParser {
         CommandRegistry.exact(prepared)?.let { return it }
         SemanticIntentEngine.parseAlias(prepared)?.let { return it }
         val prePieces = splitChain(prepared)
-        if (prePieces.size < 2) {
-            CommandPack100.parseTimedOrRecurring(prepared)?.let {
-                onHeuristic()
-                return it
-            }
-        }
         extractScheduledChain(prepared, onHeuristic)?.let { return it }
         if (prePieces.size >= 2 && CommunicationPolicy.startsMessage(prePieces.first()) &&
             (prePieces.first().contains(':') || prePieces.first().contains('"') || prePieces.first().contains('”'))) {
@@ -234,12 +228,6 @@ object AgentParser {
             return it
         }
         if (CommunicationPolicy.startsMessage(prepared)) return AgentCommand.Clarify("Specify the recipient and the exact message. For a full name, put ‘saying’ before the message.", setOf("recipient or message"))
-        if (prePieces.size < 2) {
-            CommandPack100.parse(prepared)?.let {
-                onHeuristic()
-                return it
-            }
-        }
         val flags = setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         Regex("^in (.+?) (?:enter|type|write|input) (.+)$", flags).matchEntire(prepared)?.let {
             return AgentCommand.Type(it.groupValues[2], field = it.groupValues[1])

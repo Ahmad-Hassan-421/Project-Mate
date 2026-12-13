@@ -100,20 +100,14 @@ class Prompt06DeviceTest : InstrumentationTestCase() {
         instrumentation.startActivitySync(Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         click("Mate settings")
-        assertNotNull(awaitNode("Voice & listening"))
+        assertNotNull(awaitNode("Cloud & Privacy"))
         screenshot("settings")
-        scrollTo("Autonomy, Trust & Security")
-        assertNotNull(awaitNode("Scoped Trust Rules (T2)"))
-        scrollTo("Features")
-        click("Features")
-        assertNotNull(awaitNode("Find a command"))
-        screenshot("features")
-        val search = MateControls.active!!.nodes(automation.rootInActiveWindow).single { it.isVisibleToUser && it.isEditable }
-        val filter = android.os.Bundle().apply { putCharSequence(Node.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "undo") }
-        assertTrue(search.performAction(Node.ACTION_SET_TEXT, filter))
-        assertNotNull(awaitNode("Undo · Undo last action"))
-        click("‹  Back to settings")
-        assertNotNull(awaitNode("Voice & listening"))
+        scrollTo("Voice & Speech")
+        assertNotNull(awaitNode("Voice & Speech"))
+        scrollTo("App Updates")
+        assertNotNull(awaitNode("Check for updates"))
+        click("‹  Back")
+        assertNotNull(awaitNode("Feed"))
     }
 
     fun testInstagramReelsVerticalNavigation() {

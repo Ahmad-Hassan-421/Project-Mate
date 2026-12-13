@@ -21,12 +21,12 @@ import androidx.compose.ui.unit.dp
 import dev.mate.proactive.MissionSuggestion
 import dev.mate.tools.AutonExecutionState
 
-internal val MateCyan = Color(0xFF71DBED)
-internal val MateMint = Color(0xFF5CE1A8)
-internal val MateAmber = Color(0xFFF5B74C)
-internal val MateCoral = Color(0xFFFF6B6B)
-internal val MateSlate = Color(0xFF101A2B)
-internal val MateSurfaceHigh = Color(0xFF19273C)
+internal val MateCyan = Color(0xFF38BDF8)
+internal val MateMint = Color(0xFF34D399)
+internal val MateAmber = Color(0xFFFBBF24)
+internal val MateCoral = Color(0xFFF87171)
+internal val MateSlate = Color(0xFF0F172A)
+internal val MateSurfaceHigh = Color(0xFF1E293B)
 
 /**
  * Lightweight animated presence orb reflecting Mate's live Auton 2.0, listening,
@@ -325,13 +325,13 @@ internal fun DotSegmentedBar(
 @Composable
 internal fun DotSurfaceCard(
     modifier: Modifier = Modifier,
-    borderColor: Color = MateCyan.copy(alpha = 0.14f),
+    borderColor: Color = MateSurfaceHigh,
     containerColor: Color = MateSlate,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = containerColor),
         border = BorderStroke(1.dp, borderColor)
     ) {
@@ -342,3 +342,10 @@ internal fun DotSurfaceCard(
         )
     }
 }
+
+internal class DataChange(
+    val title: String,
+    val description: String,
+    val actionLabel: String,
+    val perform: suspend () -> Unit
+)

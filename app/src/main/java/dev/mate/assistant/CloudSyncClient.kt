@@ -174,6 +174,31 @@ internal class CloudSyncClient(
         }.getOrDefault(false)
     }
 
+    suspend fun createArtifact(title: String, content: String, type: String = "brief"): Boolean = withContext(Dispatchers.IO) {
+        val base = cleanBaseUrl() ?: return@withContext false
+        if (!isConfiguredAndPermitted()) return@withContext false
+        val body = JsonCodec.encode(mapOf("title" to title, "content" to content, "type" to type, "channel_id" to "chn_general"))
+        runCatching {
+            request("POST", "$base/api/artifacts", body)
+            refresh()
+            true
+        }.getOrDefault(false)
+    }
+
+    suspend fun editArtifact(artifactId: String, content: String, title: String? = null): Boolean = withContext(Dispatchers.IO) {
+        val base = cleanBaseUrl() ?: return@withContext false
+        if (!isConfiguredAndPermitted()) return@withContext false
+        val map = buildMap<String, Any?> {
+            put("content", content)
+            if (title != null) put("title", title)
+        }
+        runCatching {
+            request("PATCH", "$base/api/artifacts/$artifactId", JsonCodec.encode(map))
+            refresh()
+            true
+        }.getOrDefault(false)
+    }
+
     private suspend fun request(method: String, url: String, body: String? = null): String {
         val resp = httpClient.execute(
             HttpRequestSpec(

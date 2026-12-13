@@ -28,8 +28,8 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-internal val MateObsidian = Color(0xFF0A0F1C)
-private const val SplashDuration = 400L
+internal val MateObsidian = Color(0xFF07090F)
+private const val SplashDuration = 300L
 
 @Composable
 fun MateAnimatedSplashScreen(onSplashFinished: () -> Unit) {

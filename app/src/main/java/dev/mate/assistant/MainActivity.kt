@@ -2,7 +2,6 @@ package dev.mate.assistant
 
 import android.content.Intent
 import android.os.Bundle
-import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -25,11 +24,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import dev.mate.tools.AutonExecutionState
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -52,38 +49,55 @@ class MainActivity : ComponentActivity() {
         startedInProcess = true
         val preferences = getSharedPreferences("welcome", MODE_PRIVATE)
         setContent {
-            val dotColors = darkColorScheme(
+            // Executive Two-Dark-Shade Palette (Obsidian Canvas + Deep Slate Surface)
+            val executiveDark = darkColorScheme(
                 primary = MateCyan,
+                onPrimary = MateObsidian,
                 secondary = MateMint,
                 tertiary = MateAmber,
                 background = MateObsidian,
-                surface = MateSlate,
-                surfaceVariant = MateSurfaceHigh,
-                surfaceContainerHighest = Color(0xFF1C2B43),
-                onBackground = Color(0xFFEAF2FA),
-                onSurface = Color(0xFFEAF2FA),
-                onSurfaceVariant = Color(0xFF9FB3C8)
+                surface = MateObsidian,
+                surfaceVariant = MateSlate,
+                surfaceContainer = MateSlate,
+                surfaceContainerHigh = MateSlate,
+                surfaceContainerHighest = MateSurfaceHigh,
+                outline = MateSurfaceHigh,
+                outlineVariant = MateSurfaceHigh,
+                onBackground = Color(0xFFF1F5F9),
+                onSurface = Color(0xFFF1F5F9),
+                onSurfaceVariant = Color(0xFF94A3B8)
             )
-            MaterialTheme(colorScheme = dotColors) {
-                Surface(modifier = Modifier.fillMaxSize()) {
+            MaterialTheme(colorScheme = executiveDark) {
+                Surface(color = MateObsidian, modifier = Modifier.fillMaxSize()) {
                     var welcomed by rememberSaveable { mutableStateOf(preferences.getBoolean("seen", false)) }
                     var splash by rememberSaveable { mutableStateOf(cold) }
-                    Crossfade(splash, animationSpec = tween(280), label = "Mate launch") { showing ->
+                    Crossfade(splash, animationSpec = tween(220), label = "Mate launch") { showing ->
                         if (showing) {
                             MateAnimatedSplashScreen { splash = false }
                         } else if (welcomed) {
-                            MateDotShell()
+                            MateWorkspaceShell()
                         } else {
-                            Column(Modifier.padding(28.dp), verticalArrangement = Arrangement.Center) {
-                                Text("MATE  /  DOT v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.labelLarge, color = MateCyan)
-                                Text("Meet Mate", style = MaterialTheme.typography.displayMedium)
-                                Spacer(Modifier.height(16.dp))
-                                Text("Offline-first Auton 2.0 mobile agent with 3-layer memory, resumable DAG workflows, Quiet Guard, and zero-trust network gating.")
+                            Column(
+                                Modifier.fillMaxSize().padding(28.dp),
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Text("MATE AGENT", style = MaterialTheme.typography.labelLarge, color = MateCyan)
+                                Spacer(Modifier.height(8.dp))
+                                Text("Personal Proactive Workspace", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(12.dp))
+                                Text(
+                                    "Unified Feed, Non-Blocking Tasks, Make Studio, and Zero-Trust Controls — synced with your Cloud API and built for mobile.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                                 Spacer(Modifier.height(24.dp))
-                                Button(onClick = {
-                                    preferences.edit().putBoolean("seen", true).apply()
-                                    welcomed = true
-                                }) { Text("Start chatting") }
+                                Button(
+                                    shape = RoundedCornerShape(12.dp),
+                                    onClick = {
+                                        preferences.edit().putBoolean("seen", true).apply()
+                                        welcomed = true
+                                    }
+                                ) { Text("Open Workspace") }
                             }
                         }
                     }
@@ -93,17 +107,13 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun MateDotShell(model: MateModel = viewModel()) {
+internal fun MateWorkspaceShell(model: MateModel = viewModel()) {
     val rows by model.exchanges.collectAsState()
     val busy by model.busy.collectAsState()
-    val activation by BroVoiceService.enabled.collectAsState()
-    val voiceStatus by BroVoiceService.status.collectAsState()
-    val listening = activation && (voiceStatus.contains("listening", true) || voiceStatus.contains("command", true))
     val error by model.error.collectAsState()
 
-    var destination by rememberSaveable { mutableStateOf("Pulse") } // Pulse | Missions | Mind | Settings | Features
+    var destination by rememberSaveable { mutableStateOf("Feed") } // Feed | Tasks | Make | Control | Settings
     var thread by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
     var input by rememberSaveable { mutableStateOf("") }
 
@@ -114,25 +124,16 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
     val pendingChain by activity.pendingChainId.collectAsState()
     val prefRevision by app.preferences.revision.collectAsState()
 
+    val cloudState by app.cloudSync.state.collectAsState()
+    val cloudApprovals by app.cloudSync.approvals.collectAsState()
     val approvals by dao.observeApprovals().collectAsState(emptyList())
     val pendingApprovals = remember(approvals) { approvals.filter { it.status == "PENDING" } }
     val briefings by dao.observeBriefings().collectAsState(emptyList())
     val chainsList by dao.observeScheduledChains().collectAsState(emptyList())
-    val missionsList by dao.observeMissions().collectAsState(emptyList())
-    val graphsList by dao.observeGraphs().collectAsState(emptyList())
-    val suggestions by app.missions.suggestions.collectAsState()
-    val execTelemetry by app.auton.executionState.collectAsState()
-    var guardNeedsAttention by remember { mutableStateOf(SystemGuardHealth.evaluate(activity).needsAttention) }
-    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                guardNeedsAttention = SystemGuardHealth.evaluate(activity).needsAttention
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
+    val scope = rememberCoroutineScope()
+
+    var history by remember { mutableStateOf<HistorySection?>(null) }
+    var sendToCloud by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(showPreferences) {
         if (showPreferences) {
@@ -141,71 +142,64 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
         }
     }
     LaunchedEffect(pendingChain) {
-        if (pendingChain == null) return@LaunchedEffect
-        activity.pendingChainId.value = null
-        destination = "Missions"
+        pendingChain?.let { id ->
+            activity.pendingChainId.value = null
+            destination = "Feed"
+            ReminderScheduler.runChain(app, activity, id, early = true)?.let { app.speak(it.body) }
+        }
     }
-
-    val scope = rememberCoroutineScope()
-    var menu by remember { mutableStateOf(false) }
-    var history by remember { mutableStateOf<HistorySection?>(null) }
-    var setup by remember { mutableStateOf(false) }
-    var cloudHub by remember { mutableStateOf(false) }
-
-    BackHandler(destination != "Pulse") {
-        destination = when (destination) {
-            "Features" -> "Settings"
-            "Settings" -> "Mind"
-            else -> "Pulse"
+    LaunchedEffect(Unit) {
+        if (app.cloudSync.isConfiguredAndPermitted()) {
+            app.cloudSync.refresh()
         }
     }
 
+    BackHandler(destination != "Feed") {
+        destination = if (destination == "Settings") "Control" else "Feed"
+    }
+
     history?.let { initial ->
-        HistoryPanel(app, rows, chainsList, initial,
+        HistoryPanel(
+            app, rows, chainsList, initial,
             onClose = { history = null },
-            onNewChat = { history = null; thread = UUID.randomUUID().toString(); input = ""; destination = "Pulse" },
-            onOpenChat = { chosen -> history = null; thread = chosen; input = ""; destination = "Pulse" },
-            onOpenMissions = { history = null; destination = "Missions" }
+            onNewChat = { history = null; thread = UUID.randomUUID().toString(); input = ""; destination = "Feed" },
+            onOpenChat = { chosen -> history = null; thread = chosen; input = ""; destination = "Feed" },
+            onOpenMissions = { history = null; destination = "Tasks" }
         )
     }
-    if (cloudHub) {
-        CloudWorkspaceSheet(app) { cloudHub = false }
-    }
-    if (setup) AlertDialog(
-        onDismissRequest = { setup = false },
-        title = { Text("Screen controls") },
-        text = { Text("Enable Mate screen controls in Android Accessibility settings so Mate can open apps, send scheduled WhatsApp messages, and answer banned WhatsApp calls in the background.") },
-        confirmButton = { TextButton(onClick = { setup = false; activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) { Text("Open settings") } },
-        dismissButton = { TextButton(onClick = { setup = false }) { Text("Close") } }
-    )
 
     Scaffold(
+        containerColor = MateObsidian,
         bottomBar = {
-            if (destination in setOf("Pulse", "Missions", "Mind")) {
-                NavigationBar(containerColor = MateSlate) {
+            if (destination in setOf("Feed", "Tasks", "Make", "Control")) {
+                NavigationBar(containerColor = MateSlate, tonalElevation = 0.dp) {
                     NavigationBarItem(
-                        selected = destination == "Pulse",
-                        onClick = { destination = "Pulse" },
-                        modifier = Modifier.testTag("nav_pulse"),
+                        selected = destination == "Feed",
+                        onClick = { destination = "Feed" },
+                        modifier = Modifier.testTag("nav_feed"),
                         icon = { Text("◉") },
-                        label = { Text(if (pendingApprovals.isNotEmpty()) "Pulse (${pendingApprovals.size})" else "Pulse") }
-                    )
-                    val activeMissions = missionsList.count { it.status == "ACTIVE" } +
-                        chainsList.count { it.status in setOf("Scheduled", "Pending unlock", "Pending controls",
-                            "Waiting for foreground access", "Waiting for network", "Awaiting approval") }
-                    NavigationBarItem(
-                        selected = destination == "Missions",
-                        onClick = { destination = "Missions" },
-                        modifier = Modifier.testTag("nav_missions"),
-                        icon = { Text("◈") },
-                        label = { Text(if (activeMissions > 0) "Missions ($activeMissions)" else "Missions") }
+                        label = { Text(if (pendingApprovals.isNotEmpty() || cloudApprovals.isNotEmpty()) "Feed (${pendingApprovals.size + cloudApprovals.size})" else "Feed") }
                     )
                     NavigationBarItem(
-                        selected = destination == "Mind",
-                        onClick = { destination = "Mind" },
-                        modifier = Modifier.testTag("nav_mind"),
-                        icon = { Text("❖") },
-                        label = { Text(if (guardNeedsAttention) "Mind · !" else "Mind") }
+                        selected = destination == "Tasks",
+                        onClick = { destination = "Tasks" },
+                        modifier = Modifier.testTag("nav_tasks"),
+                        icon = { Text("☑") },
+                        label = { Text("Tasks") }
+                    )
+                    NavigationBarItem(
+                        selected = destination == "Make",
+                        onClick = { destination = "Make" },
+                        modifier = Modifier.testTag("nav_make"),
+                        icon = { Text("▤") },
+                        label = { Text("Make") }
+                    )
+                    NavigationBarItem(
+                        selected = destination == "Control",
+                        onClick = { destination = "Control" },
+                        modifier = Modifier.testTag("nav_control"),
+                        icon = { Text("⚙") },
+                        label = { Text("Control") }
                     )
                 }
             }
@@ -216,144 +210,99 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                 .fillMaxSize()
                 .padding(innerPadding)
                 .imePadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (destination == "Pulse") {
-                val netStatus = remember(prefRevision) { app.network.statusBadge() }
-                val privacyOn = remember(prefRevision) { app.preferences.privacyMode }
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        MatePresenceOrb(
-                            executionState = execTelemetry,
-                            listening = listening,
-                            pendingApprovals = pendingApprovals.size,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Surface(
-                            color = if (privacyOn) MateCoral.copy(alpha = 0.2f) else MateSurfaceHigh,
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, (if (privacyOn) MateCoral else MateCyan).copy(alpha = 0.28f)),
-                            modifier = Modifier.testTag("network_status_badge")
-                        ) {
-                            Text(
-                                if (privacyOn) "Privacy ON" else netStatus,
-                                Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (privacyOn) MateCoral else MateCyan,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Box {
-                            IconButton(
-                                onClick = { menu = true },
-                                modifier = Modifier.size(36.dp).semantics { contentDescription = "Pulse actions" }
-                            ) {
-                                Text("⋮", style = MaterialTheme.typography.titleLarge)
-                            }
-                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                DropdownMenuItem(text = { Text("Cloud & Failover Hub") }, onClick = { menu = false; cloudHub = true })
-                                DropdownMenuItem(text = { Text("History") }, onClick = { menu = false; history = HistorySection.CHATS })
-                                DropdownMenuItem(text = { Text("Generate briefing") }, onClick = {
-                                    menu = false
-                                    scope.launch { app.missions.generateBriefingIfDue("QUIET_DIGEST") }
-                                })
-                            }
-                        }
-                        IconButton(
-                            onClick = { destination = "Settings" },
-                            modifier = Modifier.size(36.dp).semantics { contentDescription = "Mate settings" }
-                        ) {
-                            Text("⚙", color = MateCyan, style = MaterialTheme.typography.titleLarge)
-                        }
-                    }
-                    Surface(
-                        color = MateSlate,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, MateSurfaceHigh),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        VoiceToggle(compact = true)
+            if (destination != "Settings") {
+                val netStatus = remember(prefRevision, cloudState.connected) {
+                    when {
+                        app.preferences.privacyMode -> "Privacy ON"
+                        cloudState.connected -> "Cloud · ${cloudState.activeProvider}"
+                        else -> app.network.statusBadge()
                     }
                 }
-            } else if (destination in setOf("Missions", "Mind")) {
-                Text(
-                    if (destination == "Missions") "Missions & Schedule" else "Mind, Guard & Tools",
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MateCyan
-                )
-            } else {
-                Text(
-                    if (destination == "Settings") "Settings" else "Features",
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MateCyan
-                )
-            }
-
-            val execution by app.orchestrator.description.collectAsState()
-            val speaking by app.speaker.speaking.collectAsState()
-            if (busy || speaking || app.orchestrator.state.collectAsState().value in listOf(ExecutionState.RUNNING, ExecutionState.REQUESTING_GEMINI, ExecutionState.WAITING_FOR_RESPONSE)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (speaking) "Speaking…" else execution, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = { app.orchestrator.cancel(); app.speaker.stop(); BroVoiceService.active?.respond("Stopped.", false) }) { Text("Stop task") }
+                val privacyOn = remember(prefRevision) { app.preferences.privacyMode }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        when (destination) {
+                            "Tasks" -> "Tasks"
+                            "Make" -> "Make Studio"
+                            "Control" -> "Control & Vault"
+                            else -> "Mate Agent"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        color = MateSlate,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, if (privacyOn) MateCoral else if (cloudState.connected) MateMint else MateSurfaceHigh),
+                        modifier = Modifier.testTag("network_status_badge")
+                    ) {
+                        Text(
+                            netStatus,
+                            Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (privacyOn) MateCoral else if (cloudState.connected) MateMint else MateCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(
+                        onClick = { thread = UUID.randomUUID().toString(); input = ""; destination = "Feed" },
+                        modifier = Modifier.size(34.dp).semantics { contentDescription = "New thread" }
+                    ) { Text("+", style = MaterialTheme.typography.titleLarge, color = MateCyan) }
+                    IconButton(
+                        onClick = { destination = "Settings" },
+                        modifier = Modifier.size(34.dp).testTag("open_settings_btn").semantics { contentDescription = "Mate settings" }
+                    ) { Text("⋮", style = MaterialTheme.typography.titleLarge, color = MateCyan) }
                 }
             }
 
             when (destination) {
-                "Missions" -> MissionsScreen(
-                    onRunChain = { chain ->
-                        destination = "Pulse"
+                "Tasks" -> TasksHubScreen(
+                    onRunLocalChain = { chain ->
+                        destination = "Feed"
                         scope.launch {
                             ReminderScheduler.runChain(app, activity, chain.id, early = true)?.let { app.speak(it.body) }
                         }
-                    },
-                    onRunRoutine = { name ->
-                        destination = "Pulse"
-                        model.submit(activity, thread, "run routine $name") {}
                     }
                 )
-                "Mind" -> MindHubScreen(
-                    onOpenHistory = { history = it },
-                    onOpenSettings = { destination = "Settings" },
-                    onOpenFeatures = { destination = "Features" }
-                )
-                "Settings" -> AgentSettings({ destination = "Features" }, { destination = "Pulse" })
-                "Features" -> FeaturesScreen { destination = "Settings" }
+                "Make" -> MakeHubScreen()
+                "Control" -> ControlHubScreen(onOpenSettings = { destination = "Settings" })
+                "Settings" -> AgentSettings(onClose = { destination = "Feed" })
                 else -> {
                     val messages = rows.filter { it.threadId == thread }
-                    val pendingGemini by app.orchestrator.pendingGeminiOffer.collectAsState()
                     val commandHabits by app.tasksStore.tasks().observeCommandHabits().collectAsState(emptyList())
-                    val autocompleteItems = remember(input, commandHabits) {
-                        if (app.preferences.privacyMode) emptyList()
-                        else CommandAutocompleteEngine.suggest(input, commandHabits, limit = 5)
+                    val trainedMatches = remember(input, commandHabits) {
+                        if (app.preferences.privacyMode || input.length < 2) emptyList()
+                        else CommandAutocompleteEngine.suggest(input, commandHabits, limit = 4)
                     }
                     val list = rememberLazyListState()
-                    LaunchedEffect(messages.size, thread, pendingGemini) { if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex) }
-
-                    DagProgressBanner(graphsList)
+                    LaunchedEffect(messages.size, thread) { if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex) }
 
                     LazyColumn(
                         Modifier.weight(1f).fillMaxWidth(),
                         state = list,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(vertical = 8.dp)
+                        contentPadding = PaddingValues(vertical = 6.dp)
                     ) {
                         items(briefings.take(1), key = { "br_${it.id}" }) { brief ->
                             BriefingPulseCard(brief) { scope.launch { dao.dismissBriefing(brief.id) } }
                         }
-                        pendingGemini?.takeIf { it.thread == thread && !app.preferences.privacyMode }?.let { offer ->
-                            item(key = "gem_offer_${offer.expires}") {
-                                GeminiProposalCard(
-                                    offer = offer,
-                                    busy = busy,
-                                    onRun = { model.submit(activity, thread, "Run suggested command") {} },
-                                    onDismiss = { app.orchestrator.dismissGeminiOffer() }
-                                )
+                        items(cloudApprovals, key = { "cap_${it.id}" }) { cap ->
+                            DotSurfaceCard {
+                                Text("Cloud Approval · ${cap.actionType} -> ${cap.destination}", style = MaterialTheme.typography.labelLarge, color = MateAmber)
+                                Text(cap.payloadPreview, style = MaterialTheme.typography.bodySmall)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { scope.launch { app.cloudSync.decideApproval(cap.id, true) } }) { Text("Approve") }
+                                    OutlinedButton(onClick = { scope.launch { app.cloudSync.decideApproval(cap.id, false) } }) { Text("Reject") }
+                                }
                             }
                         }
                         items(pendingApprovals, key = { "ap_${it.id}" }) { req ->
@@ -365,126 +314,92 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                                 privacy = app.preferences.privacyMode
                             )
                         }
-                        items(suggestions.take(1), key = { "ps_${it.id}" }) { sug ->
-                            ProactiveSuggestionCard(sug) { scope.launch { app.missions.acceptSuggestion(sug) } }
-                        }
-                        if (messages.isEmpty()) item {
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
-                            ) {
+                        if (messages.isEmpty()) {
+                            item {
                                 Surface(
-                                    color = MateSlate.copy(alpha = 0.85f),
-                                    shape = RoundedCornerShape(20.dp),
-                                    border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.16f)),
-                                    modifier = Modifier.fillMaxWidth()
+                                    color = MateSlate,
+                                    shape = RoundedCornerShape(16.dp),
+                                    border = BorderStroke(1.dp, MateSurfaceHigh),
+                                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp).testTag("home_ready_card")
                                 ) {
                                     Column(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 18.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        Modifier.fillMaxWidth().padding(22.dp),
                                         verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        PulseHeroOrb(
-                                            executionState = execTelemetry,
-                                            listening = listening,
-                                            pendingApprovals = pendingApprovals.size
-                                        )
+                                        Text("Workspace ready", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                         Text(
-                                            "What can I handle?",
-                                            style = MaterialTheme.typography.titleLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                            textAlign = TextAlign.Center
-                                        )
-                                        Text(
-                                            "Private offline intelligence for device tools, workflows, and Quiet Guard.",
+                                            "Send a message, task, or voice request below.",
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            textAlign = TextAlign.Center
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
-                                    }
-                                }
-                                Text(
-                                    "Quick actions",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                FlowRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    listOf(
-                                        "What time is it?" to "What time is it?",
-                                        "Check battery" to "Check battery",
-                                        "25% of 480" to "What is 25% of 480?",
-                                        "Flashlight on" to "Turn on flashlight",
-                                        "Show notifications" to "Read notifications",
-                                        "Remind in 10m" to "Remind me to check project status in 10 minutes"
-                                    ).forEach { (label, prompt) ->
-                                        Surface(
-                                            onClick = { model.submit(activity, thread, prompt) {} },
-                                            enabled = !busy,
-                                            shape = RoundedCornerShape(50),
-                                            color = MateSurfaceHigh,
-                                            border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.22f))
-                                        ) {
-                                            Text(
-                                                label,
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 1
-                                            )
-                                        }
                                     }
                                 }
                             }
                         }
                         items(messages, key = { it.requestId }) { row ->
                             val privateHistory = remember(prefRevision) { app.preferences.privacyMode }
-                            AutonPulseCard(
+                            CleanFeedCard(
                                 requestId = row.requestId,
                                 question = if (privateHistory) row.task else row.question,
-                                answer = if (privateHistory) row.status else row.answer,
-                                stepsFlow = if (privateHistory) kotlinx.coroutines.flow.flowOf(emptyList()) else model.steps(row.requestId)
+                                answer = if (privateHistory) row.status else row.answer
                             )
                         }
                     }
 
-                    error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                    if (autocompleteItems.isNotEmpty() && !busy) {
-                        PulseAutocompleteBar(
-                            items = autocompleteItems,
-                            onSelect = { item ->
-                                input = item.fullPrompt.take(1200)
-                                scope.launch { CommandAutocompleteEngine.recordHabit(app, item.title, isAutofill = true) }
+                    error?.let { Text(it, color = MateCoral, style = MaterialTheme.typography.bodySmall) }
+
+                    if (trainedMatches.isNotEmpty() && !busy) {
+                        Surface(
+                            color = MateSlate,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MateSurfaceHigh),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(vertical = 4.dp)) {
+                                trainedMatches.forEach { item ->
+                                    Surface(
+                                        onClick = {
+                                            input = item.fullPrompt.take(1200)
+                                            scope.launch { CommandAutocompleteEngine.recordHabit(app, item.title, isAutofill = true) }
+                                        },
+                                        color = Color.Transparent,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            item.title,
+                                            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MateCyan
+                                        )
+                                    }
+                                }
                             }
-                        )
+                        }
                     }
+
                     Surface(
                         color = MateSlate,
-                        shape = RoundedCornerShape(20.dp),
+                        shape = RoundedCornerShape(16.dp),
                         border = BorderStroke(1.dp, MateSurfaceHigh),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
-                            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             OutlinedTextField(
                                 value = input,
                                 onValueChange = { input = it.take(1200) },
-                                placeholder = { Text("Ask Mate anything, or chain commands with “and”…") },
+                                placeholder = { Text("Ask Mate anything...") },
                                 modifier = Modifier.fillMaxWidth().testTag("pulse_input"),
                                 enabled = !busy,
-                                maxLines = 3,
+                                maxLines = 4,
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = Color.Transparent,
                                     unfocusedBorderColor = Color.Transparent,
                                     disabledBorderColor = Color.Transparent,
-                                    focusedContainerColor = Color.Transparent,
-                                    unfocusedContainerColor = Color.Transparent,
-                                    disabledContainerColor = Color.Transparent
+                                    focusedContainerColor = MateObsidian,
+                                    unfocusedContainerColor = MateObsidian
                                 )
                             )
                             Row(
@@ -492,24 +407,49 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                VoiceInput(!busy && !activation, compact = true, thread = thread) { model.submit(activity, thread, it, fromVoice = true) {} }
-                                FilledTonalButton(
-                                    onClick = { setup = true },
-                                    shape = RoundedCornerShape(50),
-                                    colors = ButtonDefaults.filledTonalButtonColors(
-                                        containerColor = MateSurfaceHigh,
-                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                    modifier = Modifier.heightIn(min = 34.dp)
-                                ) { Text("Controls", maxLines = 1) }
+                                VoiceInput(!busy, compact = true, thread = thread) {
+                                    model.submit(activity, thread, it, fromVoice = true) {}
+                                }
+                                if (cloudState.connected) {
+                                    FilterChip(
+                                        selected = sendToCloud,
+                                        onClick = { sendToCloud = !sendToCloud },
+                                        label = { Text("Cloud", maxLines = 1) }
+                                    )
+                                }
+                                TextButton(onClick = { history = HistorySection.CHATS }) {
+                                    Text("History", style = MaterialTheme.typography.labelMedium)
+                                }
                                 Spacer(Modifier.weight(1f))
                                 Button(
-                                    onClick = { model.submit(activity, thread, input) { input = "" } },
+                                    onClick = {
+                                        val txt = input.trim()
+                                        if (sendToCloud && cloudState.connected) {
+                                            input = ""
+                                            scope.launch {
+                                                val cloudAns = app.cloudSync.sendCloudMessage(txt)
+                                                if (cloudAns != null) {
+                                                    app.store.exchanges().record(
+                                                        Exchange(
+                                                            requestId = UUID.randomUUID().toString(),
+                                                            threadId = thread,
+                                                            createdAt = System.currentTimeMillis(),
+                                                            question = txt,
+                                                            answer = cloudAns,
+                                                            task = txt,
+                                                            completed = true,
+                                                            status = "Cloud"
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            model.submit(activity, thread, txt) { input = "" }
+                                        }
+                                    },
                                     enabled = !busy && input.isNotBlank(),
-                                    modifier = Modifier.testTag("pulse_send").heightIn(min = 36.dp),
-                                    shape = RoundedCornerShape(50),
-                                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.testTag("pulse_send")
                                 ) { Text(if (busy) "…" else "Send") }
                             }
                         }
@@ -521,143 +461,29 @@ internal fun MateDotShell(model: MateModel = viewModel()) {
 }
 
 @Composable
-private fun PulseAutocompleteBar(
-    items: List<dev.mate.commands.CommandAutocompleteItem>,
-    onSelect: (dev.mate.commands.CommandAutocompleteItem) -> Unit
-) {
-    Surface(
-        color = MateSlate,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.24f)),
-        modifier = Modifier.fillMaxWidth().testTag("pulse_autocomplete")
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            items.forEachIndexed { idx, item ->
-                Surface(
-                    onClick = { onSelect(item) },
-                    color = Color.Transparent,
-                    modifier = Modifier.fillMaxWidth().testTag("autocomplete_item_$idx")
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                            Text(
-                                item.title,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                item.subtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Text(
-                            item.category,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (item.category == "Learned") MateMint else MateCyan
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun GeminiProposalCard(
-    offer: ActionOrchestrator.GeminiOffer,
-    busy: Boolean,
-    onRun: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    Surface(
-        color = MateSlate,
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.32f)),
-        modifier = Modifier.fillMaxWidth().testTag("gemini_proposal_card")
-    ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "GEMINI SUGGESTION · ${offer.review.model.name.replace('_', ' ')}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MateCyan,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Text(
-                offer.review.description,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(
-                    onClick = onRun,
-                    enabled = !busy,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f).testTag("gemini_run_btn")
-                ) { Text("Run Plan", maxLines = 1) }
-                OutlinedButton(
-                    onClick = onDismiss,
-                    enabled = !busy,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.testTag("gemini_dismiss_btn")
-                ) { Text("Dismiss", maxLines = 1) }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AutonPulseCard(
+private fun CleanFeedCard(
     requestId: String,
     question: String,
-    answer: String,
-    stepsFlow: kotlinx.coroutines.flow.Flow<List<ExecutionStep>>
+    answer: String
 ) {
-    var expanded by rememberSaveable(requestId) { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(Modifier.fillMaxWidth().testTag("feed_$requestId"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             Surface(
-                color = MateCyan.copy(alpha = 0.16f),
-                shape = RoundedCornerShape(16.dp),
+                color = MateSlate,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MateCyan.copy(alpha = 0.3f)),
                 modifier = Modifier.widthIn(max = 310.dp)
             ) {
                 Text(question, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), style = MaterialTheme.typography.bodyMedium)
             }
         }
-        Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(answer, style = MaterialTheme.typography.bodyMedium)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Auton 2.0", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MateCyan)
-                    TextButton(onClick = { expanded = !expanded }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
-                        Text(if (expanded) "Hide thought" else "Reasoning", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-                if (expanded) {
-                    val steps by stepsFlow.collectAsState(emptyList())
-                    if (steps.isEmpty()) {
-                        Text("Direct reply.", style = MaterialTheme.typography.labelSmall)
-                    } else {
-                        steps.forEach { step ->
-                            Text("• ${step.action}: ${step.status}", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-            }
+        Surface(
+            color = MateSlate,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, MateSurfaceHigh),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(answer, Modifier.padding(14.dp), style = MaterialTheme.typography.bodyMedium)
         }
     }
 }

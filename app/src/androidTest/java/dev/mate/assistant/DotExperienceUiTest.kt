@@ -17,7 +17,7 @@ class DotExperienceUiTest {
     val composeRule = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun threeDestinationNavigationAndQuietGuardAndPrivacyBadgeWork() {
+    fun fourTabWebParityNavigationAndQuietGuardAndPrivacyBadgeWork() {
         val context = composeRule.activity
         context.getSharedPreferences("welcome", Context.MODE_PRIVATE).edit().putBoolean("seen", true).apply()
         val app = context.applicationContext as MateApp
@@ -26,21 +26,25 @@ class DotExperienceUiTest {
         composeRule.activityRule.scenario.recreate()
 
         try {
-            // Verify Pulse home & Privacy Mode badge
-            composeRule.onNodeWithTag("nav_pulse").assertIsDisplayed()
-            composeRule.onNodeWithTag("nav_missions").assertIsDisplayed()
-            composeRule.onNodeWithTag("nav_mind").assertIsDisplayed()
+            // Verify clean Home Feed without example command spam & Privacy badge
+            composeRule.onNodeWithTag("nav_feed").assertIsDisplayed()
+            composeRule.onNodeWithTag("nav_tasks").assertIsDisplayed()
+            composeRule.onNodeWithTag("nav_make").assertIsDisplayed()
+            composeRule.onNodeWithTag("nav_control").assertIsDisplayed()
             composeRule.onNodeWithTag("network_status_badge").assertTextContains("Privacy ON")
+            composeRule.onNodeWithTag("home_ready_card").assertIsDisplayed()
 
-            // Navigate to Missions and verify Schedule + Standing Missions tabs
-            composeRule.onNodeWithTag("nav_missions").performClick()
-            composeRule.onNodeWithTag("schedule_input").assertIsDisplayed()
-            composeRule.onNodeWithTag("missions_tab_1").performClick()
-            composeRule.onNodeWithTag("mission_title_input").assertIsDisplayed()
+            // Navigate to Tasks and verify filter + clean Automation creation
+            composeRule.onNodeWithTag("nav_tasks").performClick()
+            composeRule.onNodeWithTag("tasks_filter_3").performClick()
 
-            // Navigate to Mind -> Quiet Guard and verify Phone / WhatsApp / Records parity
-            composeRule.onNodeWithTag("nav_mind").performClick()
-            composeRule.onNodeWithTag("mind_segment_1").performClick()
+            // Navigate to Make Studio
+            composeRule.onNodeWithTag("nav_make").performClick()
+            composeRule.onNodeWithTag("make_list").assertIsDisplayed()
+
+            // Navigate to Control -> Guard & Rules and verify Quiet Guard Phone / WhatsApp / Records parity
+            composeRule.onNodeWithTag("nav_control").performClick()
+            composeRule.onNodeWithTag("control_segment_1").performClick()
             composeRule.onNodeWithText("Phone", substring = true).assertIsDisplayed()
             composeRule.onNodeWithText("WhatsApp", substring = true).assertIsDisplayed()
             composeRule.onNodeWithText("Records", substring = true).assertIsDisplayed()
@@ -50,7 +54,7 @@ class DotExperienceUiTest {
     }
 
     @Test
-    fun inlineApprovalCardAppearsAndResolvesOnPulse() {
+    fun inlineApprovalCardAppearsAndResolvesOnFeed() {
         val app = composeRule.activity.applicationContext as MateApp
         val req = runBlocking {
             app.autonomy.enqueueApproval(
@@ -58,13 +62,13 @@ class DotExperienceUiTest {
                 nodeId = "",
                 toolId = "comms.whatsapp",
                 riskTier = dev.mate.tools.RiskTier.T2,
-                title = "Send WhatsApp to Mama",
-                summary = "Send 'On my way' to Mama",
-                scopeSuggestion = "recipient:Mama"
+                title = "Send WhatsApp message",
+                summary = "Send message",
+                scopeSuggestion = "recipient:Contact"
             )
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("nav_pulse").performClick()
+        composeRule.onNodeWithTag("nav_feed").performClick()
         composeRule.onNodeWithTag("approval_card_${req.id}").assertIsDisplayed()
         composeRule.onNodeWithTag("approval_once_${req.id}").performClick()
         composeRule.waitForIdle()
